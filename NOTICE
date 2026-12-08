@@ -12,6 +12,10 @@ Changes: JavaScript/browser worker transport, bounded asynchronous fetches,
 codec-aware rendition selection, browser client-ad decline gate, safe native fallback.
 GPL version 3 is retained in LICENSE. Upstream NOTICE is reproduced below.
 
+The 1.2.0 picture-by-picture fallback and Twitch live segment title checks
+reference Lurk Morphe Patches v1.24.0, by Jordan Woodson and contributors (GPL-3.0):
+https://github.com/jordanwoodson/lurk-morphe-patches/tree/7bbb53fc02bc3c7937b4d3b6c291d5f95525b157
+
 Browser transport derives from the supplied TwitchAdSolutions vaft v68.5.7.
 Browser client-ad decline gate adapts scamorza/TwitchAdBlock vaft.user.js:
 https://github.com/scamorza/TwitchAdBlock/blob/a1453021869b43870e30fac4c384d09b60bef435/vaft.user.js

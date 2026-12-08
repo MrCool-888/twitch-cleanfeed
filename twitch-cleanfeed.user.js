@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch CleanFeed
 // @namespace    twitch-direct-session-browser-port
-// @version      1.1.6
+// @version      1.2.0
 // @downloadURL  https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @updateURL    https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @homepageURL  https://github.com/MrCool-888/twitch-cleanfeed
@@ -65,16 +65,13 @@
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
-    const directAdStatus = { version: '1.1.6', playlist: 'waiting', clientAdGate: 'checking',
+    const directAdStatus = { version: '1.2.0', playlist: 'waiting', clientAdGate: 'checking',
         channel: null, context: null, resolution: null, frameRate: null, reason: null, updatedAt: null };
     let directAdBannerTimer = null;
     window.twitchCleanFeedStatus = () => ({ ...directAdStatus, probes: { ...directAdStatus.probes } });
     window.twitchDirectStatus = window.twitchCleanFeedStatus; // Compatibility with existing console instructions.
     // Configuration and state shared between window and worker scopes
     function declareOptions(scope) {
-        scope.AdSignifiers = ['stitched-ad', 'EXT-X-CUE-OUT', 'twitch-stitched', 'EXT-X-DATERANGE:CLASS="twitch-maf-ad"'];
-        scope.KnownNonAdSignifiers = ['twitch-session', 'twitch-stream-source', 'twitch-ad-quartile', 'twitch-assignment'];
-        scope.AdSegmentURLPatterns = ['/adsquared/', '/_404/', '/processing'];
         scope.TwitchAdUrlRewriteRegex = /(X-TV-TWITCH-AD(?:-[A-Z]+)*-URLS?=")[^"]*(")/g;
         scope.UriAttributeRegex = /URI="([^"]+)"/;
         scope.ClientID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
@@ -297,8 +294,6 @@
                 const alreadyHooked = prefetchedWorkerJs.includes('hookWorkerFetch');
                 const newBlobStr = `
                     const pendingFetchRequests = new Map();
-                    ${hasAdTags.toString()}
-                    ${getMatchedAdSignifiers.toString()}
                     ${videoCodecFamily.toString()}
                     ${getStreamUrlForResolution.toString()}
                     ${getStreamVariantForResolution.toString()}
@@ -537,19 +532,20 @@
         console.log('[DIRECT] hookWorkerFetch (direct session)');
 
         const realFetch = fetch;
-        fetch = async function(url, options) {
+        fetch = async function(input, options) {
+            let url = typeof input === 'string' ? input.trimEnd() : input?.url || input?.href;
             if (typeof url === 'string') {
-                url = url.trimEnd();
+                let request = typeof input === 'string' ? url : input;
                 if ((StreamInfosByUrl[url] || /\.m3u8(?:$|[?#])/.test(url)) && !url.includes('/channel/hls/')) {
                     return new Promise(function(resolve, reject) {
                         const processAfter = async function(response) {
                             if (response.status === 200) {
-                                resolve(new Response(await processM3U8(url, await response.text(), realFetch, options)));
+                                resolve(new Response(await processM3U8(url, await response.text(), realFetch, options, request)));
                             } else {
                                 resolve(response);
                             }
                         };
-                        realFetch(url, options).then(function(response) {
+                        realFetch(request, options).then(function(response) {
                             return processAfter(response);
                         })['catch'](function(err) {
                             reject(err);
@@ -563,6 +559,7 @@
                         // parent_domains is used to determine if the player is embeded and stripping it gets rid of fake ads
                         parsedUrl.searchParams.delete('parent_domains');
                         url = parsedUrl.toString();
+                        request = input?.url ? new Request(url, input) : url;
                     }
                     return new Promise(function(resolve, reject) {
                         const processAfter = async function(response) {
@@ -630,7 +627,7 @@
                                 resolve(response);
                             }
                         };
-                        realFetch(url, options).then(function(response) {
+                        realFetch(request, options).then(function(response) {
                             return processAfter(response);
                         })['catch'](function(err) {
                             reject(err);
@@ -655,21 +652,6 @@
         }
         return newServerTime ? encodingsM3u8.replace(/(SERVER-TIME=")[0-9.]+"/, `SERVER-TIME="${newServerTime}"`) : encodingsM3u8;
     }
-    function hasAdTags(textStr) {
-        return AdSignifiers.some((s) => s && textStr.includes(s));
-    }
-    // Spoof ad completion to Twitch's GQL endpoint when an ad break is detected.
-    // Twitch's player would normally fire video_ad_impression / video_ad_quartile_complete
-    // / video_ad_pod_complete beacons as the ad plays. With ad-blocking, those beacons
-    // never fire. Spoofing them mimics the "ad played normally" signal, potentially
-    // reducing detection escalation. RADS-token extracted from the stitched-ad DATERANGE
-    // line. Failures swallowed — never block normal ad-block flow.
-
-    function getMatchedAdSignifiers(textStr) {
-        return AdSignifiers.filter((s) => textStr.includes(s));
-    }
-    // Remove ad segments from an m3u8 playlist and cache their URLs for replacement
-
     // Find the closest matching stream URL for a given resolution from a master m3u8
     // Video codec family from an m3u8 CODECS attribute. Returns 'unknown' for a missing or
     // unrecognised attribute rather than throwing — a variant without CODECS used to blow up
@@ -781,6 +763,10 @@
                             'channel/hls/' + info.ChannelName + '.m3u8' + info.UsherParams);
                         masterUrl.searchParams.set('sig', token.signature);
                         masterUrl.searchParams.set('token', token.value);
+                        if (type === 'picture-by-picture') {
+                            masterUrl.searchParams.set('player_type', type);
+                            masterUrl.searchParams.set('play_session_id', crypto.randomUUID().replaceAll('-', ''));
+                        }
                         probeStage = "master";
                         const text = await fetchBackupText(realFetch, masterUrl.href, remaining());
                         if (info.AdBreakGeneration === generation) {
@@ -802,7 +788,7 @@
             probeStage = "media";
             const text = await fetchBackupText(realFetch, variant.Url, remaining());
             if (info.AdBreakGeneration !== generation || !directSessionIsActive(info)) return null;
-            const playlist = DirectHls.parse(text, variant.Url);
+            const playlist = DirectHls.parse(text, variant.Url, true);
             if (!playlist.supported || playlist.ads || playlist.ended || !playlist.segments.length ||
                 playlist.segments.some(segment => segment.liveSequence === null)) {
                 directProbeStatus(info, type, !playlist.supported ? "unsupported-media" : playlist.ads ? "backup-has-ads" :
@@ -813,6 +799,11 @@
                     info.LoggedBackupAdsByType.add(type);
                     console.log('[DIRECT] Backup stream (' + type + ') unavailable or also has ads');
                 }
+                return null;
+            }
+            const edge = info.DirectLanes[target.Url]?.window.lastLive;
+            if (edge != null && playlist.segments.every(segment => segment.liveSequence <= edge)) {
+                directProbeStatus(info, type, 'stale-media');
                 return null;
             }
             info.FailedBackupPlayerTypes.delete(type);
@@ -899,10 +890,16 @@
             }
             state.lastQualityProbeAt = Date.now();
             const sourceProbe = searchSourceBackups(info, target, realFetch, deadline, generation, activeType);
-            const fallbackProbe = PreferLowQualityBackup && Date.now() < deadline && activeType !== 'autoplay' ?
-                probeBackupType(info, 'autoplay', target, realFetch, deadline, generation) : Promise.resolve(null);
+            const fallbackTypes = PreferLowQualityBackup ? ['autoplay'] : [];
+            if (PreferLowQualityBackup && info.IsShowingAd) fallbackTypes.push('picture-by-picture');
+            const fallbackProbe = Promise.all(fallbackTypes.filter(type => type !== activeType && Date.now() < deadline)
+                .map(type => probeBackupType(info, type, target, realFetch, deadline, generation)));
             let best = await sourceProbe;
-            if (!best) best = await fallbackProbe;
+            if (!best) {
+                for (const candidate of await fallbackProbe) {
+                    if (candidate && (!best || backupQualityScore(candidate, target) > backupQualityScore(best, target))) best = candidate;
+                }
+            }
             if (best && info.AdBreakGeneration === generation) state.activeType = best.type;
             return best;
         })();
@@ -955,8 +952,32 @@
             if (!Number.isSafeInteger(n) || n > MAX_SEQUENCE) throw new Error('Invalid broadcast sequence');
             return n;
         }
-        function parse(text, base) {
-            const out = { variants: [], segments: [], hints: [], ads: false, ended: false,
+        function adTitle(title, live) {
+            const label = title.trim();
+            return /^(?:(?:amazon|dcm)(?:$|\|)|ad(?:$|[-_ ]))/i.test(label) ||
+                (live && label !== '' && label.toLowerCase() !== 'live');
+        }
+        function hasAdTags(text, live) {
+            if (/^[\t ]*#EXT-X-CUE-OUT/m.test(text)) return true;
+            for (const [, label] of text.matchAll(/^[\t ]*#EXTINF:[^,\r\n]*,([^\r\n]*)/gm)) {
+                if (adTitle(label, live)) return true;
+            }
+            for (const [, range] of text.matchAll(/^[\t ]*#EXT-X-DATERANGE:([^\r\n]*)/gm)) {
+                if (/stitched-ad|twitch-stitched|X-TV-TWITCH-AD/.test(range)) return true;
+                // MAF metadata can accompany live video. A creative ID in STREAM-SOURCE identifies ad media.
+                if (live && /(?:^|,)CLASS="twitch-stream-source"(?:,|$)/.test(range)) {
+                    const source = /(?:^|,)X-TV-TWITCH-STREAM-SOURCE="([^"]*)"/.exec(range);
+                    if (source && source[1].toLowerCase() !== 'live') return true;
+                }
+            }
+            return false;
+        }
+        function adResource(uri) {
+            return /\/(?:adsquared|_404|processing)\//.test(new URL(uri).pathname);
+        }
+        function parse(text, base, knownLive = false) {
+            const live = knownLive || /^[\t ]*#EXT-X-TWITCH-LIVE-SEQUENCE:/m.test(text);
+            const out = { variants: [], segments: [], hints: [], ads: hasAdTags(text, live), ended: false,
                 targetDuration: 2, version: 3, mediaSequence: null, supported: text.startsWith('#EXTM3U') };
             if (text.length > 512 * 1024) { out.supported = false; return out; }
             let seq = null, date = -1, duration = 0, map = null, variant = null, discontinuity = false, cueOut = false, adSegment = false;
@@ -973,7 +994,10 @@
                     else if (line.startsWith('#EXT-X-CUE-OUT')) { cueOut = true; out.ads = true; }
                     else if (line.startsWith('#EXT-X-CUE-IN')) cueOut = false;
                     else if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
-                        out.hints.push({ liveSequence: cueOut ? null : seq, uri: resolve(base, value(line)), map });
+                        const uri = resolve(base, value(line));
+                        const blocked = cueOut || adResource(uri);
+                        if (blocked) out.ads = true;
+                        out.hints.push({ liveSequence: blocked ? null : seq, uri, map });
                         if (seq !== null) seq++;
                     } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
                         date = Date.parse(value(line));
@@ -982,7 +1006,7 @@
                     else if (line.startsWith('#EXTINF:')) {
                         const parts = value(line).split(',');
                         duration = Number(parts[0]);
-                        adSegment = cueOut || /^ad(?:$|[-_ ])/i.test(parts.slice(1).join(','));
+                        adSegment = cueOut || adTitle(parts.slice(1).join(','), live);
                         if (adSegment) out.ads = true;
                     } else if (line.startsWith('#EXT-X-MAP:')) {
                         const attrs = attributes(value(line));
@@ -993,9 +1017,6 @@
                     else if (line === '#EXT-X-ENDLIST') out.ended = true;
                     else if (line.startsWith('#EXT-X-DATERANGE:')) {
                         attributes(value(line));
-                        // A generic twitch-trigger is also present on clean live
-                        // playlists. Only actual ad identifiers/attributes count.
-                        if (/stitched-ad|twitch-maf-ad|X-TV-TWITCH-AD/.test(line)) out.ads = true;
                     } else if (!line.startsWith('#')) {
                         const uri = resolve(base, line);
                         if (variant) {
@@ -1011,7 +1032,7 @@
                             variant = null;
                         } else {
                             if (!(duration > 0 && duration <= 60) || !Number.isFinite(duration)) throw new Error('Invalid segment duration');
-                            const blocked = adSegment || /\/(?:adsquared|_404|processing)\//.test(new URL(uri).pathname);
+                            const blocked = adSegment || adResource(uri);
                             if (blocked) out.ads = true;
                             out.segments.push({ liveSequence: blocked ? null : seq, uri, duration, map, date, discontinuity });
                             if (seq !== null) seq++;
@@ -1031,6 +1052,8 @@
                 this.lastLive = null; this.nextDate = -1; this.discontinuities = 0; this.seconds = 0; this.version = 3;
             }
             absorb(playlist, source) {
+                // An ad can be in the prefetch hints before its first labeled segment appears.
+                if (playlist.ads) return;
                 this.version = Math.max(this.version, playlist.version);
                 for (const segment of playlist.segments) {
                     const number = segment.liveSequence;
@@ -1048,8 +1071,7 @@
                 if (!playlist.supported || playlist.ads || playlist.ended || !playlist.segments.length ||
                     playlist.segments.some(s => s.liveSequence === null)) return false;
                 this.absorb(playlist, source);
-                this.advance();
-                return this.window.length > 0;
+                return this.advance();
             }
             advance() {
                 let added = false;
@@ -1392,19 +1414,19 @@
             else signal?.addEventListener('abort', fail, { once: true });
         });
     }
-    async function processM3U8(url, textStr, realFetch, options = {}) {
+    async function processM3U8(url, textStr, realFetch, options = {}, request = url) {
         const started = Date.now(), info = StreamInfosByUrl[url], target = info?.Urls[url];
+        const signal = options?.signal === undefined ? request?.signal : options.signal;
         let nativeText = textStr;
         for (;;) {
-            if (options.signal?.aborted) {
+            if (signal?.aborted) {
                 const error = new Error('Playback request cancelled'); error.name = 'AbortError'; throw error;
             }
             if (info && (StreamInfos[info.ChannelName] !== info || StreamInfosByUrl[url] !== info)) {
                 const error = new Error('Playback session replaced'); error.name = 'AbortError'; throw error;
             }
             const output = await processDirectPlaylist(url, nativeText, realFetch);
-            const parsed = DirectHls.parse(output, url);
-            if (!StrictAdBlocking || !(parsed.ads || hasAdTags(output))) return output;
+            if (!StrictAdBlocking || !DirectHls.parse(output, url, !!info).ads) return output;
             // No detected ad playlist crosses this boundary in strict mode.
             // Waiting cannot create a live feed when Twitch supplies only ads.
             if (Date.now() - started >= StrictAdWaitLimitMs) {
@@ -1412,13 +1434,13 @@
                 throw new Error('No clean live content available; detected ad playlist withheld');
             }
             if (info) reportDirectAdStatus(info, target, 'waiting', null, null, 'Detected ad playlist withheld; retrying clean sources');
-            await directWaitDelay(Math.min(StrictAdPollMs, StrictAdWaitLimitMs - (Date.now() - started)), options.signal);
+            await directWaitDelay(Math.min(StrictAdPollMs, StrictAdWaitLimitMs - (Date.now() - started)), signal);
             if (info) info.LastSeenAt = Date.now();
             try {
-                nativeText = await fetchBackupText(realFetch, url,
-                    Math.min(BackupRequestTimeoutMs, Math.max(1, StrictAdWaitLimitMs - (Date.now() - started))), options);
+                nativeText = await fetchBackupText(realFetch, request,
+                    Math.min(BackupRequestTimeoutMs, Math.max(1, StrictAdWaitLimitMs - (Date.now() - started))), { ...options, signal });
             } catch (error) {
-                if (options.signal?.aborted) throw error;
+                if (signal?.aborted) throw error;
                 if (info) reportDirectAdStatus(info, target, 'waiting', null, null, 'Native playlist refresh failed; retrying');
             }
         }
@@ -1427,9 +1449,9 @@
         const info = StreamInfosByUrl[url], target = info?.Urls[url];
         if (!info || !target) return textStr;
         info.LastSeenAt = Date.now();
-        const primary = DirectHls.parse(textStr, url);
+        const primary = DirectHls.parse(textStr, url, true);
         if (!primary.supported || !primary.segments.length) {
-            info.IsShowingAd = primary.ads || hasAdTags(textStr);
+            info.IsShowingAd = primary.ads;
             info.ActiveBackupPlayerType = null;
             delete info.DirectLanes[url];
             reportDirectAdStatus(info, target, info.IsShowingAd ? 'unsupported' : 'native', null, null,
@@ -1484,9 +1506,8 @@
         }
         const output = lane.window.finish(lane.latestPrimary, backupUsed);
         if (!output) {
-            // Same policy as the Android patch: never answer a media request with
-            // invented/empty bytes or a permanently repeated dead playlist.
-            delete info.DirectLanes[url];
+            // Keep the live edge while strict mode waits so a stale backup cannot rewind playback.
+            if (!StrictAdBlocking || !primary.ads) delete info.DirectLanes[url];
             info.ActiveBackupPlayerType = null;
             console.log(StrictAdBlocking ? '[DIRECT] No clean replacement yet — strict mode will withhold detected ads' :
                 '[DIRECT] No safe replacement — preserving native playback (ads may appear)');
@@ -1518,6 +1539,14 @@
     }
     // Request a playback access token from Twitch GQL using the given player type
     function getAccessToken(channelName, playerType, timeoutMs = 5000) {
+        if (playerType === 'picture-by-picture') {
+            return gqlRequest({
+                operationName: 'StreamAccessTokenQuery',
+                variables: { channelName, params: { platform: 'android', playerType } },
+                query: 'query StreamAccessTokenQuery($channelName: String!, $params: PlaybackAccessTokenParams!) {' +
+                    ' streamPlaybackAccessToken(channelName: $channelName, params: $params) { value signature } }'
+            }, timeoutMs, true);
+        }
         const body = {
             operationName: 'PlaybackAccessToken',
             variables: {
@@ -1536,8 +1565,8 @@
         return gqlRequest(body, timeoutMs);
     }
     // Send a GQL request to Twitch via the main thread (workers can't make credentialed requests)
-    function gqlRequest(body, timeoutMs = 5000) {
-        if (!GQLDeviceID) {
+    function gqlRequest(body, timeoutMs = 5000, anonymousAndroid = false) {
+        if (!anonymousAndroid && !GQLDeviceID) {
             GQLDeviceIDInvented = true;
             GQLDeviceID = '';
             const dcharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -1546,14 +1575,16 @@
                 GQLDeviceID += dcharacters.charAt(Math.floor(Math.random() * dcharactersLength));
             }
         }
-        let headers = {
-            'Client-ID': ClientID,
-            'X-Device-Id': GQLDeviceID,
-            ...(AuthorizationHeader && {'Authorization': AuthorizationHeader}),
+        const headers = {
+            'Client-ID': anonymousAndroid ? 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp' : ClientID,
             'Content-Type': 'text/plain;charset=UTF-8',
-            ...(!GQLDeviceIDInvented && ClientIntegrityHeader && {'Client-Integrity': ClientIntegrityHeader}),
-            ...(ClientVersion && {'Client-Version': ClientVersion}),
-            ...(ClientSession && {'Client-Session-Id': ClientSession})
+            ...(!anonymousAndroid && {
+                'X-Device-Id': GQLDeviceID,
+                ...(AuthorizationHeader && {'Authorization': AuthorizationHeader}),
+                ...(!GQLDeviceIDInvented && ClientIntegrityHeader && {'Client-Integrity': ClientIntegrityHeader}),
+                ...(ClientVersion && {'Client-Version': ClientVersion}),
+                ...(ClientSession && {'Client-Session-Id': ClientSession})
+            })
         };
         return new Promise((resolve, reject) => {
             const requestId = Math.random().toString(36).substring(2, 15);
@@ -1564,7 +1595,8 @@
                 options: {
                     method: 'POST',
                     body: JSON.stringify(body),
-                    headers
+                    headers,
+                    ...(anonymousAndroid && { credentials: 'omit' })
                 }
             };
             const timeoutId = setTimeout(() => {

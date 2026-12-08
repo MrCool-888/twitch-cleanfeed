@@ -10,7 +10,7 @@ A browser userscript that tries to block Twitch ads while keeping stream quality
 2. Click **Install the script** above, then confirm installation in your extension.
 3. Disable other Twitch ad-blocking userscripts and refresh Twitch.
 
-Already using Twitch Direct Session? Choose **Check for updates** for the existing script in Violentmonkey, then refresh Twitch. It will become **Twitch CleanFeed v1.1.6**. Keep automatic updates enabled. If you install a new copy using the link instead, disable the old copy to avoid running both. If the link only shows code, replace the entire source of your existing script and save it.
+Already using Twitch Direct Session? Choose **Check for updates** for the existing script in Violentmonkey, then refresh Twitch. Keep automatic updates enabled. If you install a new copy using the link instead, disable the old copy to avoid running both. If the link only shows code, replace the entire source of your existing script and save it.
 
 ## What to expect
 
@@ -19,6 +19,8 @@ Already using Twitch Direct Session? Choose **Check for updates** for the existi
 - If no clean stream is available, playback may pause or buffer. Some ads may still get through; this is experimental.
 
 Version 1.1.6 restores your saved unmuted setting if Twitch starts the stream muted after a page refresh. Saved mute and zero-volume settings are respected. Recovery runs only during startup, waits for playback, and yields to mouse/touch or keyboard input. If your browser denies audible autoplay, playback continues muted and you can unmute normally.
+
+Version 1.2.0 detects Twitch's current Amazon and DCM creative labels and ad source markers, withholds ad prefetch URLs, and checks playlists fetched as `Request` or `URL` objects. An anonymous picture-by-picture backup can keep video playing at up to 360p during a break. CleanFeed checks that backup for ads and waits if no clean feed is available.
 
 Need help or want the technical details? Expand the guide below.
 
@@ -67,14 +69,14 @@ localStorage.removeItem('twitchDirect_allowNativeAds');
 
 ### Quality and transport
 
-- Direct backup sessions use `mobile_feed` on the Android platform and `popout` on the web platform. `autoplay` is probed alongside them as a last-resort candidate; a compatible full-quality source is preferred over it. This prevents slow source probes from consuming the entire search budget before autoplay is tried.
+- Direct backup sessions use `mobile_feed` on the Android platform and `popout` on the web platform. `autoplay` and Android `picture-by-picture` provide lower-resolution options during ad breaks. Compatible full-quality sources take priority, and every backup must advance playback. The picture-by-picture request uses anonymous playback.
 - Resolution, frame rate, and codec matching guide selection. The native quality ladder remains intact; compatible lower quality may be used if full quality is unavailable. The script cannot force a rendition that Twitch does not supply.
 - Warm backup polling runs roughly every two seconds after each probe finishes, while the session is active. Cached media is reused only if it is at most 750 ms old and adds a newer broadcast segment; otherwise the current media is refreshed. Backup requests bypass HTTP caches. Searches have a 2.2-second budget and bounded requests.
 - One forward-moving broadcast sequence/timestamp timeline governs source switching. Published URLs stay stable and source/map changes receive HLS discontinuities. Ad transitions do not force player reloads or insert empty video segments.
 - GraphQL header capture now handles `Request` objects and seeds newly created workers with previously captured headers. Native request objects still pass through unchanged.
 - Twitch's browser client-ad refusal hook is checked again after success so it can recover if Twitch resets its manager. A declined hook is not proof that every client ad was prevented.
 
-To disable the potentially low-quality autoplay candidate, set `twitchAdSolutions_preferLowQualityBackup` to `'false'` in Twitch's localStorage and refresh. To restore it, remove that key. This preference carries over from older custom scripts.
+To disable the lower-quality autoplay and picture-by-picture candidates, set `twitchAdSolutions_preferLowQualityBackup` to `'false'` in Twitch's localStorage and refresh. To restore them, remove that key. This preference carries over from older custom scripts.
 
 ### Live delay (v1.1.2)
 
@@ -106,11 +108,13 @@ The result includes version, strict mode, playlist outcome, backup context/quali
 
 The banner shows **checking replacement streams**, **ad playlist replaced** with context and quality, or **ads withheld** while waiting. Under the optional native-ad policy, it may report **no clean replacement; native playback**. It hides when clean native playback returns or playlist updates stop. Selecting a clean playlist does not by itself prove that the video decoded successfully.
 
-If `twitchCleanFeedStatus is not a function`, first verify version 1.1.6 is installed and enabled, refresh, and select the main page console context. Violentmonkey's generic **Syntax error?** warning can also indicate an injection failure; see the [maintainer's explanation](https://github.com/violentmonkey/violentmonkey/discussions/1744). Errors for blocked analytics/tracking requests do not establish that stream ads were blocked.
+If `twitchCleanFeedStatus is not a function`, first verify the latest version is installed and enabled, refresh, and select the main page console context. Violentmonkey's generic **Syntax error?** warning can also indicate an injection failure. See the [maintainer's explanation](https://github.com/violentmonkey/violentmonkey/discussions/1744).
 
 ### Validation
 
-60 automated tests passed with Node.js 24, including page-refresh audio restoration, saved mute/zero volume, manual input, autoplay rejection, and cleanup. The direct toggle was previously checked in a local browser player preview for mouse/keyboard operation, saved preferences, expired status, and player/control replacement. Coverage includes the generic-trigger regression, actual ad attributes, backup selection and deadlines, autoplay budget access, strict waiting and timeout/cancellation, unsupported ad playlists, native recovery, forward/stable HLS timelines, header capture, client-ad rechecks, whole-script startup, and generated-worker initialization.
+67 automated tests passed with Node.js 24. Coverage includes current creative labels, ad prefetch rejection, anonymous backup requests, strict waiting and cancellation, worker initialization, forward HLS timelines and page-refresh audio restoration.
+
+Replays of two December 2026 Twitch ad breaks withheld 88 playlist responses containing ad URLs and resumed when clean media returned. Each included an early ad-prefetch poll, which was also checked with a clean backup present. Live anonymous checks found playable 360p picture-by-picture media and rejected a picture-by-picture playlist carrying ads. [December ad break fixtures](https://github.com/ryanbr/TwitchAdSolutions/tree/v68.5.112/tests/fixtures)
 
 Read-only network requests obtained HTTP 200 token, master, and media responses for Dantes in all three contexts. The sampled renditions were 284x160 (`mobile_feed`), 1280x720 (`popout`), and 640x360 (`autoplay`); these samples are not claims about the full available quality ladders. The fixed parser accepted each captured playlist.
 
@@ -124,6 +128,8 @@ node --test test-cleanfeed.cjs
 ### Attribution and license
 
 Android adaptation source: `ryykitty/twitch-patched`, commit `ac1d3cbe090a482a256219938e6b77211319c95b`, especially `PlaylistSessions.java`, `AdRuntime.java`, `HlsPlaylist.java`, and `LiveWindow.java`.
+
+The picture-by-picture backup and live segment title checks reference Lurk's Twitch Android patch. [Lurk Morphe Patches v1.24.0](https://github.com/jordanwoodson/lurk-morphe-patches/tree/7bbb53fc02bc3c7937b4d3b6c291d5f95525b157)
 
 Browser transport derives from the supplied vaft v68.5.7 and local stability changes. The client-ad gate derives from [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock/blob/a1453021869b43870e30fac4c384d09b60bef435/vaft.user.js), commit `a1453021869b43870e30fac4c384d09b60bef435`.
 

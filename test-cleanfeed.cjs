@@ -10,7 +10,7 @@ function fn(name) {
     return source.slice(start, source.indexOf('\n    }', start) + 6);
 }
 const BASE = 'https://video-weaver.test.hls.ttvnw.net/live/main.m3u8';
-const target = { Resolution: '1920x1080', FrameRate: 60, Codecs: 'avc1.4D402A,mp4a.40.2' };
+const target = { Resolution: '1920x1080', FrameRate: 60, Codecs: 'avc1.4D402A,mp4a.40.2', Url: BASE };
 function live(seq, prefix = 'main', count = 2, date = null, map = null) {
     let text = `#EXTM3U\n#EXT-X-VERSION:${map ? 6 : 3}\n#EXT-X-TARGETDURATION:2\n#EXT-X-TWITCH-LIVE-SEQUENCE:${seq}\n`;
     if (date) text += '#EXT-X-PROGRAM-DATE-TIME:' + date + '\n';
@@ -22,7 +22,7 @@ const AD = '#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-DATERANGE:ID="stitched-ad",
 function master(type, variants = [{ res: '1920x1080', fps: 60 }]) {
     return '#EXTM3U\n' + variants.map(v => `#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=${v.res},FRAME-RATE=${v.fps ?? 60},CODECS="${v.codec || target.Codecs}"\nhttps://video-weaver.test.hls.ttvnw.net/${type}/${v.res}.m3u8\n`).join('');
 }
-const names = ['declareOptions', 'createStreamInfo', 'parseAttributes', 'videoCodecFamily', 'hasAdTags',
+const names = ['declareOptions', 'createStreamInfo', 'parseAttributes', 'videoCodecFamily',
     'getStreamVariantForResolution', 'getStreamUrlForResolution', 'backupQualityScore', 'isFullQualityBackup',
     'fetchBackupText', 'probeBackupType', 'searchSourceBackups', 'findBackupStream', 'directSessionIsActive',
     'watchDirectBackup', 'reportDirectAdStatus', 'directProbeStatus', 'directWaitDelay',
@@ -30,7 +30,7 @@ const names = ['declareOptions', 'createStreamInfo', 'parseAttributes', 'videoCo
 function setup(plans = {}) {
     const messages = [], tokens = [], requests = [];
     const ctx = vm.createContext({ console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
-        setInterval, clearInterval, Response, Headers, URL, Blob, AbortController, Date, Map, Set, Uint8Array, atob,
+        setInterval, clearInterval, Request, Response, Headers, URL, Blob, AbortController, Date, Map, Set, Uint8Array, atob, crypto,
         postMessage: message => messages.push(message) });
     ctx.window = ctx; ctx.self = ctx;
     ctx.directAdStatus = { clientAdGate: 'checking' };
@@ -65,6 +65,30 @@ test('token requests follow Android platform selection and use a full GraphQL do
     for (const type of ['mobile_feed', 'popout', 'autoplay']) await s.ctx.getAccessToken('test', type);
     assert.deepEqual(bodies.map(b => b.variables.platform), ['android', 'web', 'android']);
     assert(bodies.every(b => b.query.includes('playerBackend: "mediaplayer"')));
+});
+test('the picture-by-picture token request does not carry the Twitch website session', async () => {
+    const s = setup();
+    s.ctx.AuthorizationHeader = 'OAuth synthetic-test';
+    s.ctx.GQLDeviceID = 'synthetic-device';
+    s.ctx.ClientIntegrityHeader = 'synthetic-integrity';
+    s.ctx.ClientSession = 'synthetic-session';
+    s.ctx.ClientVersion = 'synthetic-version';
+    s.ctx.pendingFetchRequests = new Map();
+    let sent;
+    s.ctx.postMessage = message => {
+        sent = message.value;
+        const pending = s.ctx.pendingFetchRequests.get(sent.id);
+        clearTimeout(pending.timeoutId);
+        s.ctx.pendingFetchRequests.delete(sent.id);
+        pending.resolve(new Response('{}'));
+    };
+    vm.runInContext(fn('getAccessToken') + '\n' + fn('gqlRequest'), s.ctx);
+    await s.ctx.getAccessToken('test', 'picture-by-picture');
+    assert.equal(sent.url, 'https://gql.twitch.tv/gql');
+    assert.equal(sent.options.credentials, 'omit');
+    assert.deepEqual(Object.keys(sent.options.headers).sort(), ['Client-ID', 'Content-Type']);
+    assert.deepEqual(JSON.parse(sent.options.body).variables,
+        { channelName: 'test', params: { platform: 'android', playerType: 'picture-by-picture' } });
 });
 
 test('page header capture handles Request objects without changing the native request', async () => {
@@ -102,6 +126,19 @@ test('autoplay is last resort and can be disabled', async () => {
     disabled.ctx.PreferLowQualityBackup = false;
     assert.equal(await disabled.ctx.findBackupStream(disabled.info, target, disabled.realFetch), null);
     assert(!disabled.tokens.includes('autoplay'));
+});
+test('a fresh picture-by-picture stream can replace ads when the full-quality backup is stale', async () => {
+    const s = setup({ mobile_feed: { clean: true, seq: 88 },
+        'picture-by-picture': { clean: true, seq: 102, variants: [{ res: '640x360', fps: 30 }] } });
+    s.ctx.StrictAdBlocking = true;
+    await s.ctx.processM3U8(BASE, live(100), s.realFetch);
+    const out = await s.ctx.processM3U8(BASE, AD, s.realFetch);
+    assert(out.includes('picture-by-picture102.ts'));
+    assert(!out.includes('ad.ts'));
+    assert.equal(s.info.DirectProbeStatus.mobile_feed.state, 'stale-media');
+    assert.equal(s.messages.at(-1).activeBackupPlayerType, 'picture-by-picture');
+    const masterUrl = s.requests.map(url => new URL(url)).find(url => url.searchParams.get('player_type') === 'picture-by-picture');
+    assert.match(masterUrl.searchParams.get('play_session_id'), /^[0-9a-f]{32}$/);
 });
 test('unsupported backup formats and missing broadcast sequences are not spliced', async () => {
     const s = setup();
@@ -165,7 +202,6 @@ test('a generic twitch-trigger on real-shaped live media is not an ad marker', (
     const p = s.hls.parse(text, BASE);
     assert(p.supported); assert.equal(p.ads, false);
     assert.equal(p.segments.filter(segment => segment.liveSequence !== null).length, 8);
-    assert.equal(s.ctx.hasAdTags(text), false);
 });
 test('a clean backup with twitch-trigger metadata is accepted and replaces actual ad media', async () => {
     const s = setup({ mobile_feed: { clean: true } });
@@ -182,6 +218,69 @@ test('a clean backup with twitch-trigger metadata is accepted and replaces actua
 test('actual ad attributes on a trigger still count as an ad', () => {
     const s = setup();
     assert(s.hls.parse(live(3681) + CLEAN_TRIGGER.replace('\n', ',X-TV-TWITCH-AD-POD-POSITION="0"\n'), BASE).ads);
+});
+test('current creative titles cannot pass as numbered live segments', async () => {
+    for (const title of ['Amazon|creative', 'DCM|creative']) {
+        const s = setup({ mobile_feed: { clean: true } });
+        s.ctx.StrictAdBlocking = true;
+        const primary = live(100, 'commercial', 1).replace(',live', ',' + title);
+        assert.equal(s.hls.parse(primary, BASE).ads, true);
+        const out = await s.ctx.processM3U8(BASE, primary, s.realFetch);
+        assert(!out.includes('commercial100.ts'));
+        assert(out.includes('mobile_feed100.ts'));
+    }
+});
+test('Twitch ad source cues count even when the segment titles are empty', () => {
+    const s = setup();
+    const manifest = live(100, 'main', 1).replace(',live', ',');
+    const cue = '#EXT-X-DATERANGE:ID="source-1",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="creative"\n';
+    assert.equal(s.hls.parse(manifest + cue, BASE).ads, true);
+    const maf = '#EXT-X-DATERANGE:ID="maf-1",CLASS="twitch-maf-ad"\n';
+    assert.equal(s.hls.parse(manifest + maf + cue.replace('creative', 'live'), BASE).ads, false);
+});
+test('a marked playlist cannot publish its ad prefetch URLs through a clean backup', async () => {
+    const s = setup({ mobile_feed: { clean: true, seq: 88 } });
+    s.ctx.StrictAdBlocking = true;
+    const primary = live(100) + '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n' +
+        '#EXT-X-TWITCH-PREFETCH:commercial102.ts\n#EXT-X-TWITCH-PREFETCH:commercial103.ts\n';
+    const out = await s.ctx.processM3U8(BASE, primary, s.realFetch);
+    assert(!out.includes('commercial'));
+    assert(out.includes('mobile_feed101.ts'));
+    assert.equal(s.messages.at(-1).status, 'replaced');
+});
+test('the worker routes Request and URL playlists through the same ad checks as strings', async () => {
+    const s = setup(), calls = [];
+    s.ctx.fetch = async (input, options) => {
+        calls.push({ input, options });
+        return new Response(AD);
+    };
+    let processed = 0;
+    s.ctx.processM3U8 = async (url, text, fetch, options) => {
+        assert.equal(url, BASE);
+        assert.equal(text, AD);
+        processed++;
+        return live(20);
+    };
+    vm.runInContext(fn('hookWorkerFetch'), s.ctx);
+    s.ctx.hookWorkerFetch();
+    const request = new Request(BASE, { headers: { Accept: 'application/vnd.apple.mpegurl' } });
+    assert.match(await (await s.ctx.fetch(request)).text(), /main20\.ts/);
+    assert.equal(calls[0].input, request);
+    assert.match(await (await s.ctx.fetch(new URL(BASE))).text(), /main20\.ts/);
+    assert.equal(processed, 2);
+    const segment = new Request(BASE.replace('main.m3u8', 'segment.ts'));
+    assert.equal(await (await s.ctx.fetch(segment)).text(), AD);
+    assert.equal(calls.at(-1).input, segment);
+});
+test('cancelling a Request stops the worker waiting on a clean playlist', async () => {
+    const s = setup(), controller = new AbortController();
+    s.ctx.StrictAdBlocking = true;
+    s.ctx.fetch = async input => input instanceof Request ? new Response(AD) : s.realFetch(input);
+    vm.runInContext(fn('hookWorkerFetch'), s.ctx);
+    s.ctx.hookWorkerFetch();
+    const rejection = assert.rejects(s.ctx.fetch(new Request(BASE, { signal: controller.signal })), { name: 'AbortError' });
+    const timer = setTimeout(() => controller.abort(), 10);
+    try { await rejection; } finally { clearTimeout(timer); }
 });
 test('autoplay is probed before slow source contexts exhaust the budget', async () => {
     const s = setup({ mobile_feed: { hang: true }, popout: { hang: true }, autoplay: { clean: true, variants: [{ res: '640x360', fps: 30 }] } });
@@ -452,7 +551,7 @@ test('actual generated worker initializes the direct-session model and loads Twi
     s.ctx.XMLHttpRequest = class { open() {} overrideMimeType() {} send() { this.responseText = 'globalThis.originalWorkerLoaded = true;'; } };
     s.ctx.getWorkersForReinsert = () => []; s.ctx.getCleanWorker = w => w; s.ctx.reinsertWorkers = w => w;
     s.ctx.isValidWorker = () => true; s.ctx.twitchWorkers = [];
-    vm.runInContext(['getMatchedAdSignifiers', 'getAccessToken', 'gqlRequest', 'getWasmWorkerJs',
+    vm.runInContext(['getAccessToken', 'gqlRequest', 'getWasmWorkerJs',
         'getServerTimeFromM3u8', 'replaceServerTimeInM3u8', 'pruneStreamInfos', 'hookWorkerFetch', 'maskAsNative']
         .map(fn).join('\n') + '\nlet injectedBlobUrl = null; let originalRevokeObjectURL = null;\n' + fn('hookWindowWorker') +
         '\nhookWindowWorker(); new window.Worker("blob:https://www.twitch.tv/original");', s.ctx);
