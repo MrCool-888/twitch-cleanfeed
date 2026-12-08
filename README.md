@@ -14,13 +14,15 @@ Already using Twitch Direct Session? Choose **Check for updates** for the existi
 
 ## What to expect
 
-- Tries to find an ad-free stream at the closest available quality.
+- Keeps the quality you select in Twitch whenever a clean compatible feed offers it. Choose **Source** in Twitch's Quality menu for the broadcaster's resolution.
 - Shows a status message when replacing ads or waiting for clean content. Click the white **CleanFeed toggle** in the bottom-right player controls to show or hide it. No slash means **On**; a slash means **Off**. Your choice is saved.
 - If no clean stream is available, playback may pause or buffer. Some ads may still get through; this is experimental.
 
 Version 1.1.6 restores your saved unmuted setting if Twitch starts the stream muted after a page refresh. Saved mute and zero-volume settings are respected. Recovery runs only during startup, waits for playback, and yields to mouse/touch or keyboard input. If your browser denies audible autoplay, playback continues muted and you can unmute normally.
 
 Version 1.2.0 detects Twitch's current Amazon and DCM creative labels and ad source markers, withholds ad prefetch URLs, and checks playlists fetched as `Request` or `URL` objects. An anonymous picture-by-picture backup can keep video playing at up to 360p during a break. CleanFeed checks that backup for ads and waits if no clean feed is available.
+
+Version 1.2.1 resumes when Twitch's dated markers and complete segments confirm that live video has returned. Old ad entries can stay in the rolling playlist after that point. CleanFeed checks for the selected Source quality before using a warmed lower-resolution backup. It also tries Twitch's full-quality PlayStation feed for ads soon after opening a channel.
 
 Need help or want the technical details? Expand the guide below.
 
@@ -76,7 +78,7 @@ localStorage.removeItem('twitchDirect_allowNativeAds');
 - GraphQL header capture now handles `Request` objects and seeds newly created workers with previously captured headers. Native request objects still pass through unchanged.
 - Twitch's browser client-ad refusal hook is checked again after success so it can recover if Twitch resets its manager. A declined hook is not proof that every client ad was prevented.
 
-To disable the lower-quality autoplay and picture-by-picture candidates, set `twitchAdSolutions_preferLowQualityBackup` to `'false'` in Twitch's localStorage and refresh. To restore them, remove that key. This preference carries over from older custom scripts.
+To keep the selected resolution and frame rate during a break, set `twitchAdSolutions_preferLowQualityBackup` to `'false'` in Twitch's localStorage and refresh. CleanFeed waits if it cannot find a clean feed at that quality. Remove the key to allow lower-quality backups again.
 
 ### Live delay (v1.1.2)
 
@@ -112,9 +114,13 @@ If `twitchCleanFeedStatus is not a function`, first verify the latest version is
 
 ### Validation
 
-67 automated tests passed with Node.js 24. Coverage includes current creative labels, ad prefetch rejection, anonymous backup requests, strict waiting and cancellation, worker initialization, forward HLS timelines and page-refresh audio restoration.
+75 automated tests passed with Node.js 24. Coverage includes current creative labels, ad prefetch rejection, anonymous backup requests, strict waiting and cancellation, worker initialization, Source-quality selection, post-ad recovery and page-refresh audio restoration.
 
 Replays of two December 2026 Twitch ad breaks withheld 88 playlist responses containing ad URLs and resumed when clean media returned. Each included an early ad-prefetch poll, which was also checked with a clean backup present. Live anonymous checks found playable 360p picture-by-picture media and rejected a picture-by-picture playlist carrying ads. [December ad break fixtures](https://github.com/ryanbr/TwitchAdSolutions/tree/v68.5.112/tests/fixtures)
+
+The 1.2.1 recovery check replayed five December breaks. Playback resumed earlier in four and at the same point in the fifth. The relay returned zero known ad segment or ad prefetch URLs in the replays. [December ad break fixtures](https://github.com/ryanbr/TwitchAdSolutions/tree/v68.5.112/tests/fixtures)
+
+The 1.2.1 Helium test decoded Jynxzi at 1080p60 Source. A controlled playlist test on the live stream switched to a clean 1920×1080 backup and returned to the main stream at that resolution. A separate opening session buffered when Twitch marked every available feed as carrying ads.
 
 Read-only network requests obtained HTTP 200 token, master, and media responses for Dantes in all three contexts. The sampled renditions were 284x160 (`mobile_feed`), 1280x720 (`popout`), and 640x360 (`autoplay`); these samples are not claims about the full available quality ladders. The fixed parser accepted each captured playlist.
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch CleanFeed
 // @namespace    twitch-direct-session-browser-port
-// @version      1.2.0
+// @version      1.2.1
 // @downloadURL  https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @updateURL    https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @homepageURL  https://github.com/MrCool-888/twitch-cleanfeed
@@ -65,7 +65,7 @@
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
-    const directAdStatus = { version: '1.2.0', playlist: 'waiting', clientAdGate: 'checking',
+    const directAdStatus = { version: '1.2.1', playlist: 'waiting', clientAdGate: 'checking',
         channel: null, context: null, resolution: null, frameRate: null, reason: null, updatedAt: null };
     let directAdBannerTimer = null;
     window.twitchCleanFeedStatus = () => ({ ...directAdStatus, probes: { ...directAdStatus.probes } });
@@ -143,8 +143,9 @@
     // When adding a new streamInfo field, declare it here with an appropriate
     // zero value so the complete shape is visible in one place.
     function createStreamInfo(channelName, encodingsM3u8, usherParams) {
+        const now = Date.now();
         return {
-            ChannelName: channelName, LastSeenAt: Date.now(), EncodingsM3U8: encodingsM3u8,
+            ChannelName: channelName, StartedAt: now, LastSeenAt: now, EncodingsM3U8: encodingsM3u8,
             UsherParams: usherParams, Urls: Object.create(null), ResolutionList: [],
             ModifiedM3U8: null, IsUsingModifiedM3U8: false, IsShowingAd: false, IsMidroll: false,
             BackupEncodingsM3U8Cache: [], BackupMasterFetchedAt: Object.create(null),
@@ -297,6 +298,7 @@
                     ${videoCodecFamily.toString()}
                     ${getStreamUrlForResolution.toString()}
                     ${getStreamVariantForResolution.toString()}
+                    ${backupQualityKey.toString()}
                     ${backupQualityScore.toString()}
                     ${isFullQualityBackup.toString()}
                     ${fetchBackupText.toString()}
@@ -690,24 +692,28 @@
                 !(attrs.CODECS || '').split(',').some(c => c.trim().slice(0, 4).toLowerCase() === codecKey)) continue;
             candidates.push({ Url: next, Resolution: `${w}x${h}`,
                 FrameRate: Number(attrs['FRAME-RATE']) || 0, Codecs: attrs.CODECS,
-                Area: w * h, Exact: w === tw && h === th });
+                Video: attrs.VIDEO || '', Area: w * h, Exact: w === tw && h === th });
         }
         const tf = Number(target.FrameRate) || 0;
         candidates.sort((a, b) => Number(b.Exact) - Number(a.Exact) ||
             Math.abs(a.Area - tw * th) - Math.abs(b.Area - tw * th) ||
-            Math.abs(a.FrameRate - tf) - Math.abs(b.FrameRate - tf));
+            Math.abs(a.FrameRate - tf) - Math.abs(b.FrameRate - tf) ||
+            Number(b.Video === target.Video) - Number(a.Video === target.Video));
         return candidates[0] || null;
     }
     function getStreamUrlForResolution(master, target) {
         return getStreamVariantForResolution(master, target)?.Url || null;
     }
+    function backupQualityKey(target) {
+        return [target.Resolution, target.FrameRate, target.Codecs, target.Video].join('/');
+    }
     function backupQualityScore(candidate, target) {
         const [w, h] = String(target.Resolution).split('x').map(Number);
         const tf = Number(target.FrameRate) || 0;
         const v = candidate.variant;
-        // Resolution dominates; frame rate breaks ties between similar variants.
-        return Math.min(1, v.Area / (w * h)) * 1000 +
-            (tf ? Math.min(1, v.FrameRate / tf) : 1) * 100;
+        // Keep the selected dimensions first, then consider lower-resolution or slower feeds.
+        return (v.Resolution === target.Resolution ? 1000 : 0) + Math.min(1, v.Area / (w * h)) * 1000 +
+            (tf ? Math.min(1, v.FrameRate / tf) : 1) * 100 + Number(!!target.Video && v.Video === target.Video);
     }
     function isFullQualityBackup(candidate, target) {
         return !!candidate && candidate.variant.Resolution === target.Resolution &&
@@ -763,8 +769,8 @@
                             'channel/hls/' + info.ChannelName + '.m3u8' + info.UsherParams);
                         masterUrl.searchParams.set('sig', token.signature);
                         masterUrl.searchParams.set('token', token.value);
-                        if (type === 'picture-by-picture') {
-                            masterUrl.searchParams.set('player_type', type);
+                        if (type === 'picture-by-picture' || type === 'site-ps4') {
+                            masterUrl.searchParams.set('player_type', type === 'site-ps4' ? 'site' : type);
                             masterUrl.searchParams.set('play_session_id', crypto.randomUUID().replaceAll('-', ''));
                         }
                         probeStage = "master";
@@ -785,10 +791,14 @@
             if (info.AdBreakGeneration !== generation || !directSessionIsActive(info)) return null;
             const variant = getStreamVariantForResolution(master, target);
             if (!variant) { directProbeStatus(info, type, "no-compatible-rendition"); return null; }
+            if (!PreferLowQualityBackup && !isFullQualityBackup({ variant }, target)) {
+                directProbeStatus(info, type, 'lower-quality-disabled');
+                return null;
+            }
             probeStage = "media";
             const text = await fetchBackupText(realFetch, variant.Url, remaining());
             if (info.AdBreakGeneration !== generation || !directSessionIsActive(info)) return null;
-            const playlist = DirectHls.parse(text, variant.Url, true);
+            const playlist = DirectHls.recoverLiveTail(DirectHls.parse(text, variant.Url, true), text);
             if (!playlist.supported || playlist.ads || playlist.ended || !playlist.segments.length ||
                 playlist.segments.some(segment => segment.liveSequence === null)) {
                 directProbeStatus(info, type, !playlist.supported ? "unsupported-media" : playlist.ads ? "backup-has-ads" :
@@ -822,6 +832,8 @@
     }
     async function searchSourceBackups(info, target, realFetch, deadline, generation, exclude) {
         const types = BackupPlayerTypes.filter(t => t !== exclude && t !== 'autoplay');
+        const channelStartAd = info.IsShowingAd && Date.now() - info.StartedAt < 90000;
+        if (channelStartAd && exclude !== 'site-ps4') types.unshift('site-ps4');
         // Only a Source-capable type may be pinned ahead of the quality search.
         const pinned = info.PinnedBackupPlayerType;
         if (PinBackupPlayerType && ['mobile_feed', 'popout'].includes(pinned) && types.includes(pinned)) {
@@ -829,9 +841,9 @@
             types.unshift(pinned);
         }
         let best = null;
-        // Two simultaneous probes keep the search short without a burst of every type.
-        for (let i = 0; i < types.length && Date.now() < deadline; i += 2) {
-            const probes = types.slice(i, i + 2).map(type =>
+        const batchSize = channelStartAd ? 3 : 2;
+        for (let i = 0; i < types.length && Date.now() < deadline; i += batchSize) {
+            const probes = types.slice(i, i + batchSize).map(type =>
                 probeBackupType(info, type, target, realFetch, deadline, generation));
             const all = Promise.all(probes);
             // A slow competing endpoint must not delay an already-clean full-quality
@@ -849,16 +861,21 @@
         }
         return best;
     }
-    async function findBackupStream(info, target, realFetch) {
+    async function findBackupStream(info, target, realFetch, preferFullQuality = false) {
         const generation = info.AdBreakGeneration;
-        const key = target.Resolution + '/' + target.FrameRate + '/' + videoCodecFamily(target.Codecs);
+        const key = backupQualityKey(target);
         const state = info.BackupPlaybackByQuality[key] ||= {
             activeType: null, inFlight: null, lastResult: null, resultAt: 0,
-            lastQualityProbeAt: 0, upgradeType: null, upgradeProbe: null
+            lastQualityProbeAt: 0, upgradeType: null, upgradeProbe: null, preferFullQuality: false
         };
-        if (state.inFlight) return state.inFlight;
+        if (state.inFlight) {
+            state.preferFullQuality ||= preferFullQuality;
+            return state.inFlight;
+        }
         // Coalesce simultaneous requests, never replay a playlist for whole seconds.
-        if (state.lastResult && Date.now() - state.resultAt < 250) return state.lastResult;
+        if (state.lastResult && !state.upgradeType && Date.now() - state.resultAt < 250 &&
+            (!preferFullQuality || isFullQualityBackup(state.lastResult, target))) return state.lastResult;
+        state.preferFullQuality = preferFullQuality;
         const search = (async () => {
             const deadline = Date.now() + BackupSearchBudgetMs;
             const activeType = state.upgradeType || state.activeType;
@@ -867,7 +884,7 @@
             if (!active && state.activeType && activeType !== state.activeType && Date.now() < deadline) {
                 active = await probeBackupType(info, state.activeType, target, realFetch, deadline, generation);
             }
-            if (active) {
+            if (active && (!state.preferFullQuality || isFullQualityBackup(active, target))) {
                 state.activeType = active.type;
                 if (!isFullQualityBackup(active, target) && !state.upgradeProbe &&
                     Date.now() - state.lastQualityProbeAt >= BackupQualityRetryMs) {
@@ -895,7 +912,8 @@
             const fallbackProbe = Promise.all(fallbackTypes.filter(type => type !== activeType && Date.now() < deadline)
                 .map(type => probeBackupType(info, type, target, realFetch, deadline, generation)));
             let best = await sourceProbe;
-            if (!best) {
+            if (active && (!best || backupQualityScore(active, target) > backupQualityScore(best, target))) best = active;
+            if (!isFullQualityBackup(best, target)) {
                 for (const candidate of await fallbackProbe) {
                     if (candidate && (!best || backupQualityScore(candidate, target) > backupQualityScore(best, target))) best = candidate;
                 }
@@ -980,7 +998,7 @@
             const out = { variants: [], segments: [], hints: [], ads: hasAdTags(text, live), ended: false,
                 targetDuration: 2, version: 3, mediaSequence: null, supported: text.startsWith('#EXTM3U') };
             if (text.length > 512 * 1024) { out.supported = false; return out; }
-            let seq = null, date = -1, duration = 0, map = null, variant = null, discontinuity = false, cueOut = false, adSegment = false;
+            let seq = null, date = -1, duration = 0, map = null, variant = null, discontinuity = false, cueOut = false, adSegment = false, labeledLive = false;
             const value = line => line.slice(line.indexOf(':') + 1);
             try {
                 for (const raw of text.split('\n')) {
@@ -1005,8 +1023,10 @@
                     } else if (line.startsWith('#EXT-X-TARGETDURATION:')) out.targetDuration = Number(value(line));
                     else if (line.startsWith('#EXTINF:')) {
                         const parts = value(line).split(',');
+                        const title = parts.slice(1).join(',').trim();
                         duration = Number(parts[0]);
-                        adSegment = cueOut || adTitle(parts.slice(1).join(','), live);
+                        labeledLive = title.toLowerCase() === 'live';
+                        adSegment = cueOut || adTitle(title, live);
                         if (adSegment) out.ads = true;
                     } else if (line.startsWith('#EXT-X-MAP:')) {
                         const attrs = attributes(value(line));
@@ -1034,7 +1054,7 @@
                             if (!(duration > 0 && duration <= 60) || !Number.isFinite(duration)) throw new Error('Invalid segment duration');
                             const blocked = adSegment || adResource(uri);
                             if (blocked) out.ads = true;
-                            out.segments.push({ liveSequence: blocked ? null : seq, uri, duration, map, date, discontinuity });
+                            out.segments.push({ liveSequence: blocked ? null : seq, uri, duration, map, date, discontinuity, labeledLive });
                             if (seq !== null) seq++;
                             duration = 0; date = -1; discontinuity = false; adSegment = false;
                         }
@@ -1045,6 +1065,41 @@
                 !Number.isInteger(out.version) || out.version < 1 || out.version > 20 || out.variants.length > 64 ||
                 out.segments.length > 256 || out.hints.length > 8 || variant || duration !== 0) out.supported = false;
             return out;
+        }
+        function recoverLiveTail(playlist, text) {
+            if (!playlist.ads || !playlist.supported || !playlist.segments.at(-1)?.labeledLive ||
+                /^[\t ]*#EXT-X-CUE-OUT/m.test(text)) return playlist;
+
+            let adEnd = -1, lastAdSource = -1, liveSince = -1;
+            for (const [, range] of text.matchAll(/^[\t ]*#EXT-X-DATERANGE:([^\r\n]*)/gm)) {
+                const attrs = attributes(range.trim());
+                if (attrs.CLASS === 'twitch-stitched-ad') {
+                    const start = Date.parse(attrs['START-DATE']);
+                    const end = attrs['END-DATE'] ? Date.parse(attrs['END-DATE']) : start + Math.round(Number(attrs.DURATION) * 1000);
+                    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return playlist;
+                    adEnd = Math.max(adEnd, end);
+                    const podSeconds = Number(attrs['X-TV-TWITCH-AD-POD-FILLED-DURATION']);
+                    if (attrs['X-TV-TWITCH-AD-POD-POSITION'] === '0' && Number.isFinite(podSeconds) && podSeconds > 0) {
+                        adEnd = Math.max(adEnd, start + Math.round(podSeconds * 1000));
+                    }
+                } else if (attrs.CLASS === 'twitch-stream-source') {
+                    const start = Date.parse(attrs['START-DATE']);
+                    const source = attrs['X-TV-TWITCH-STREAM-SOURCE'];
+                    if (!Number.isFinite(start) || !source) return playlist;
+                    if (source === 'live') liveSince = Math.max(liveSince, start);
+                    else lastAdSource = Math.max(lastAdSource, start);
+                } else if (attrs.CLASS !== 'twitch-ad-quartile' && /stitched-ad|twitch-stitched|X-TV-TWITCH-AD/.test(range)) {
+                    return playlist;
+                }
+            }
+            if (adEnd < 0 || liveSince < adEnd || liveSince <= lastAdSource) return playlist;
+
+            // Twitch keeps the old ad in the rolling playlist after it publishes dated live segments again.
+            const lastUnverified = playlist.segments.findLastIndex(segment =>
+                !segment.labeledLive || segment.liveSequence === null || segment.date < liveSince ||
+                (segment.map && adResource(segment.map)));
+            const segments = playlist.segments.slice(lastUnverified + 1);
+            return segments.length ? { ...playlist, ads: false, segments, hints: [] } : playlist;
         }
         class LiveWindow {
             constructor() {
@@ -1147,7 +1202,7 @@
                 return lines.join('\n') + '\n';
             }
         }
-        return { parse, attributes, resolve, LiveWindow };
+        return { parse, recoverLiveTail, attributes, resolve, LiveWindow };
     }
 
     const DirectHls = createDirectHlsTools();
@@ -1386,7 +1441,7 @@
             try {
                 const backup = await findBackupStream(info, watched, realFetch);
                 if (backup && directSessionIsActive(info)) {
-                    const key = watched.Resolution + '/' + watched.FrameRate + '/' + videoCodecFamily(watched.Codecs);
+                    const key = backupQualityKey(watched);
                     info.DirectSnapshots[key] = { backup, observed: Date.now() };
                     const keys = Object.keys(info.DirectSnapshots);
                     while (keys.length > 3) delete info.DirectSnapshots[keys.shift()];
@@ -1449,7 +1504,8 @@
         const info = StreamInfosByUrl[url], target = info?.Urls[url];
         if (!info || !target) return textStr;
         info.LastSeenAt = Date.now();
-        const primary = DirectHls.parse(textStr, url, true);
+        const upstream = DirectHls.parse(textStr, url, true);
+        const primary = DirectHls.recoverLiveTail(upstream, textStr);
         if (!primary.supported || !primary.segments.length) {
             info.IsShowingAd = primary.ads;
             info.ActiveBackupPlayerType = null;
@@ -1471,36 +1527,40 @@
         const lane = info.DirectLanes[url] ||= { window: new DirectHls.LiveWindow(), latestPrimary: primary, latestNative: textStr, lastType: null };
         lane.latestPrimary = primary;
         lane.latestNative = textStr;
+        if (upstream.ads) {
+            lane.window.hints.clear();
+            lane.window.emittedHints.clear();
+        }
         lane.window.absorb(primary, 'main');
         lane.window.advance();
         let backupUsed = false;
         if (needsReplacement) {
             reportDirectAdStatus(info, target, 'searching');
-            const key = target.Resolution + '/' + target.FrameRate + '/' + videoCodecFamily(target.Codecs);
+            const key = backupQualityKey(target);
             const warm = info.DirectSnapshots[key];
             // Warm sessions save token/master setup. Their media must be recent
             // and advance the broadcast edge; an old non-advancing snapshot
             // must not suppress a foreground refresh for another eight seconds.
             const warmAge = warm ? Date.now() - warm.observed : Infinity;
-            if (warm && warmAge >= 0 && warmAge <= 750 && warm.backup.playlist.segments.some(segment =>
-                segment.liveSequence !== null && (lane.window.lastLive === null || segment.liveSequence > lane.window.lastLive))) {
-                backupUsed = lane.window.acceptCleanBackup(warm.backup.playlist, warm.backup.type);
-                if (backupUsed) { lane.lastType = warm.backup.type; lane.lastVariant = warm.backup.variant; }
-            }
-            if (!backupUsed) {
-                const backup = await findBackupStream(info, target, realFetch);
+            const warmBackup = warm && warmAge >= 0 && warmAge <= 750 && warm.backup.playlist.segments.some(segment =>
+                segment.liveSequence !== null && (lane.window.lastLive === null || segment.liveSequence > lane.window.lastLive)) ? warm.backup : null;
+            const preferFullQuality = (primary.ads && !wasAd) || !!info.BackupPlaybackByQuality[key]?.upgradeType;
+            let backup = warmBackup;
+            if (!backup || (preferFullQuality && !isFullQualityBackup(backup, target))) {
+                const checked = await findBackupStream(info, target, realFetch, preferFullQuality);
                 if (!directSessionIsActive(info)) return textStr;
                 // A newer poll may already have returned to native playback.
                 // Its status and response take precedence over this late search.
                 if (lane.latestPrimary !== primary) return lane.latestOutput || lane.latestNative;
-                if (backup) {
-                    backupUsed = lane.window.acceptCleanBackup(backup.playlist, backup.type);
-                    if (backupUsed) {
-                        lane.lastType = backup.type;
-                        lane.lastVariant = backup.variant;
-                        info.DirectSnapshots[key] = { backup, observed: Date.now() };
-                        console.log('[DIRECT] Backup ' + backup.type + ' — ' + backup.variant.Resolution + ' @ ' + backup.variant.FrameRate + 'fps');
-                    }
+                if (checked && (!backup || backupQualityScore(checked, target) > backupQualityScore(backup, target))) backup = checked;
+            }
+            if (backup && lane.window.acceptCleanBackup(backup.playlist, backup.type)) {
+                backupUsed = true;
+                lane.lastType = backup.type;
+                lane.lastVariant = backup.variant;
+                if (backup !== warmBackup) {
+                    info.DirectSnapshots[key] = { backup, observed: Date.now() };
+                    console.log('[DIRECT] Backup ' + backup.type + ' — ' + backup.variant.Resolution + ' @ ' + backup.variant.FrameRate + 'fps');
                 }
             }
         }
@@ -1547,6 +1607,7 @@
                     ' streamPlaybackAccessToken(channelName: $channelName, params: $params) { value signature } }'
             }, timeoutMs, true);
         }
+        const playStation = playerType === 'site-ps4';
         const body = {
             operationName: 'PlaybackAccessToken',
             variables: {
@@ -1554,8 +1615,8 @@
                 login: channelName,
                 isVod: false,
                 vodID: "",
-                playerType: playerType,
-                platform: playerType === 'popout' ? 'web' : 'android'
+                playerType: playStation ? 'site' : playerType,
+                platform: playStation ? 'ps4' : playerType === 'popout' ? 'web' : 'android'
             },
             query: 'query PlaybackAccessToken($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!, $platform: String!) {' +
                 ' streamPlaybackAccessToken(channelName: $login, params: {platform: $platform, playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) { value signature }' +
@@ -2454,7 +2515,7 @@
         const lsPreferLow = localStorage.getItem('twitchAdSolutions_preferLowQualityBackup');
         if (lsPreferLow === 'false') {
             PreferLowQualityBackup = false;
-            console.log('[DIRECT] 360p fallback disabled via localStorage — clean matching higher-quality contexts only');
+            console.log('[DIRECT] Backups must match the selected resolution and frame rate');
         }
         const lsFastAutoplay = localStorage.getItem('twitchAdSolutions_fastAutoplayFirstTry');
         if (lsFastAutoplay === 'false') {

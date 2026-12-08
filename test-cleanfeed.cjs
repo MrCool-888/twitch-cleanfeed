@@ -23,7 +23,7 @@ function master(type, variants = [{ res: '1920x1080', fps: 60 }]) {
     return '#EXTM3U\n' + variants.map(v => `#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=${v.res},FRAME-RATE=${v.fps ?? 60},CODECS="${v.codec || target.Codecs}"\nhttps://video-weaver.test.hls.ttvnw.net/${type}/${v.res}.m3u8\n`).join('');
 }
 const names = ['declareOptions', 'createStreamInfo', 'parseAttributes', 'videoCodecFamily',
-    'getStreamVariantForResolution', 'getStreamUrlForResolution', 'backupQualityScore', 'isFullQualityBackup',
+    'getStreamVariantForResolution', 'getStreamUrlForResolution', 'backupQualityKey', 'backupQualityScore', 'isFullQualityBackup',
     'fetchBackupText', 'probeBackupType', 'searchSourceBackups', 'findBackupStream', 'directSessionIsActive',
     'watchDirectBackup', 'reportDirectAdStatus', 'directProbeStatus', 'directWaitDelay',
     'processDirectPlaylist', 'processM3U8', 'createDirectHlsTools'];
@@ -62,8 +62,9 @@ test('token requests follow Android platform selection and use a full GraphQL do
     const s = setup(), bodies = [];
     s.ctx.gqlRequest = body => { bodies.push(body); return Promise.resolve(new Response('{}')); };
     vm.runInContext(fn('getAccessToken'), s.ctx);
-    for (const type of ['mobile_feed', 'popout', 'autoplay']) await s.ctx.getAccessToken('test', type);
-    assert.deepEqual(bodies.map(b => b.variables.platform), ['android', 'web', 'android']);
+    for (const type of ['mobile_feed', 'popout', 'autoplay', 'site-ps4']) await s.ctx.getAccessToken('test', type);
+    assert.deepEqual(bodies.map(b => b.variables.platform), ['android', 'web', 'android', 'ps4']);
+    assert.equal(bodies.at(-1).variables.playerType, 'site');
     assert(bodies.every(b => b.query.includes('playerBackend: "mediaplayer"')));
 });
 test('the picture-by-picture token request does not carry the Twitch website session', async () => {
@@ -118,6 +119,28 @@ test('matching popout quality beats an earlier low-quality mobile_feed result', 
     const s = setup({ mobile_feed: { clean: true, variants: [{ res: '854x480', fps: 30 }] }, popout: { clean: true } });
     assert.equal((await s.ctx.findBackupStream(s.info, target, s.realFetch)).type, 'popout');
 });
+test('a matching Source group wins when two compatible renditions have the same resolution and frame rate', () => {
+    const s = setup();
+    const rendition = '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="avc1.4D402A,mp4a.40.2",VIDEO=';
+    const variants = '#EXTM3U\n' + rendition + '"other"\nhttps://video-weaver.test.hls.ttvnw.net/other.m3u8\n' +
+        rendition + '"chunked"\nhttps://video-weaver.test.hls.ttvnw.net/source.m3u8\n';
+    assert(s.ctx.getStreamVariantForResolution(variants, { ...target, Video: 'chunked' }).Url.endsWith('/source.m3u8'));
+    assert(s.ctx.getStreamVariantForResolution(variants, { ...target, Video: 'other' }).Url.endsWith('/other.m3u8'));
+});
+test('warm backups are scoped to the selected video group and codec', () => {
+    const s = setup();
+    const source = { ...target, Video: 'chunked', Codecs: 'hvc1.1.6.L120.90' };
+    assert.notEqual(s.ctx.backupQualityKey(source), s.ctx.backupQualityKey({ ...source, Video: '1440p60' }));
+    assert.notEqual(s.ctx.backupQualityKey(source), s.ctx.backupQualityKey({ ...source, Codecs: 'hev1.1.6.L120.90' }));
+});
+test('the best usable resolution wins across backup contexts when Source is unavailable', async () => {
+    const low = { clean: true, variants: [{ res: '284x160', fps: 30 }] };
+    const s = setup({ mobile_feed: low, autoplay: { clean: true, variants: [{ res: '640x360', fps: 30 }] } });
+    assert.equal((await s.ctx.findBackupStream(s.info, target, s.realFetch)).type, 'autoplay');
+    const sourceOnly = setup({ mobile_feed: low });
+    sourceOnly.ctx.PreferLowQualityBackup = false;
+    assert.equal(await sourceOnly.ctx.findBackupStream(sourceOnly.info, target, sourceOnly.realFetch), null);
+});
 test('autoplay is last resort and can be disabled', async () => {
     const s = setup({ autoplay: { clean: true, variants: [{ res: '640x360', fps: 30 }] } });
     assert.equal((await s.ctx.findBackupStream(s.info, target, s.realFetch)).type, 'autoplay');
@@ -139,6 +162,23 @@ test('a fresh picture-by-picture stream can replace ads when the full-quality ba
     assert.equal(s.messages.at(-1).activeBackupPlayerType, 'picture-by-picture');
     const masterUrl = s.requests.map(url => new URL(url)).find(url => url.searchParams.get('player_type') === 'picture-by-picture');
     assert.match(masterUrl.searchParams.get('play_session_id'), /^[0-9a-f]{32}$/);
+});
+test('an ad soon after opening a channel can use a fresh full-quality PlayStation feed', async () => {
+    const s = setup({ 'site-ps4': { clean: true } });
+    s.ctx.StrictAdBlocking = true;
+    s.ctx.StrictAdWaitLimitMs = 0;
+    const out = await s.ctx.processM3U8(BASE, AD, s.realFetch);
+    assert(out.includes('site-ps4100.ts'));
+    assert.equal(s.messages.at(-1).resolution, '1920x1080');
+    const master = s.requests.map(url => new URL(url)).find(url => url.searchParams.get('token') === 'site-ps4');
+    assert.equal(master.searchParams.get('player_type'), 'site');
+    assert.match(master.searchParams.get('play_session_id'), /^[0-9a-f]{32}$/);
+
+    const later = setup({ popout: { clean: true }, 'site-ps4': { clean: true } });
+    later.info.StartedAt = Date.now() - 91_000;
+    await later.ctx.processM3U8(BASE, AD, later.realFetch);
+    assert(!later.tokens.includes('site-ps4'));
+    assert.equal(later.messages.at(-1).activeBackupPlayerType, 'popout');
 });
 test('unsupported backup formats and missing broadcast sequences are not spliced', async () => {
     const s = setup();
@@ -247,6 +287,50 @@ test('a marked playlist cannot publish its ad prefetch URLs through a clean back
     assert(!out.includes('commercial'));
     assert(out.includes('mobile_feed101.ts'));
     assert.equal(s.messages.at(-1).status, 'replaced');
+});
+const AD_RETURN = `#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-07T00:00:00Z",DURATION=30
+#EXT-X-DATERANGE:ID="ad-source",CLASS="twitch-stream-source",START-DATE="2026-12-07T00:00:00Z",X-TV-TWITCH-STREAM-SOURCE="creative"
+#EXT-X-DATERANGE:ID="live-source",CLASS="twitch-stream-source",START-DATE="2026-12-07T00:00:30Z",X-TV-TWITCH-STREAM-SOURCE="live"
+#EXT-X-PROGRAM-DATE-TIME:2026-12-07T00:00:28Z
+#EXTINF:2,DCM|creative
+commercial.ts
+#EXT-X-DISCONTINUITY
+#EXT-X-TWITCH-LIVE-SEQUENCE:101
+#EXT-X-PROGRAM-DATE-TIME:2026-12-07T00:00:30Z
+#EXTINF:2,live
+returned101.ts
+#EXT-X-PROGRAM-DATE-TIME:2026-12-07T00:00:32Z
+#EXTINF:2,live
+returned102.ts
+#EXT-X-TWITCH-PREFETCH:commercial103.ts
+`;
+test('strict playback resumes on the verified live tail while the ad marker and ad segments are retained', async () => {
+    const s = setup();
+    s.ctx.StrictAdBlocking = true;
+    s.ctx.StrictAdWaitLimitMs = 0;
+    await s.ctx.processM3U8(BASE, live(100, 'main', 1) + '#EXT-X-TWITCH-PREFETCH:unverified101.ts\n', s.realFetch);
+    const out = await s.ctx.processM3U8(BASE, AD_RETURN, s.realFetch);
+    assert.match(out, /returned101\.ts/);
+    assert.match(out, /returned102\.ts/);
+    assert.doesNotMatch(out, /commercial|unverified101|stitched-ad|TWITCH-PREFETCH/);
+    assert.equal(s.messages.at(-1).status, 'native');
+});
+test('a live marker does not release a pending ad or an unverified tail', async () => {
+    const cases = [
+        AD_RETURN.replace('DURATION=30', 'DURATION=31'),
+        AD_RETURN.replace('DURATION=30', 'DURATION=30,X-TV-TWITCH-AD-POD-POSITION=0,X-TV-TWITCH-AD-POD-FILLED-DURATION=60'),
+        AD_RETURN.replace('START-DATE="2026-12-07T00:00:30Z"', 'START-DATE="2026-12-06T23:59:00Z"'),
+        AD_RETURN.replaceAll(',live\n', ',\n'),
+        AD_RETURN + '#EXT-X-CUE-OUT:30\n'
+    ];
+    for (const manifest of cases) {
+        const s = setup();
+        s.ctx.StrictAdBlocking = true;
+        s.ctx.StrictAdWaitLimitMs = 0;
+        await assert.rejects(s.ctx.processM3U8(BASE, manifest, s.realFetch), /detected ad playlist withheld/);
+    }
 });
 test('the worker routes Request and URL playlists through the same ad checks as strings', async () => {
     const s = setup(), calls = [];
@@ -735,8 +819,7 @@ test('startup recovery expires and stops on navigation or pagehide', async () =>
 
 test('an aged warm playlist cannot suppress a fresh foreground media request', async () => {
     const s = setup({ mobile_feed: { clean: true, seq: 120 } });
-    // Use the implementation's codec family to avoid fixture assumptions.
-    const actualKey = target.Resolution + '/' + target.FrameRate + '/' + s.ctx.videoCodecFamily(target.Codecs);
+    const actualKey = s.ctx.backupQualityKey(target);
     s.info.DirectSnapshots[actualKey] = { observed: Date.now() - 3000,
         backup: { type: 'mobile_feed', variant: target, playlist: s.hls.parse(live(100, 'stale', 14), BASE) } };
     const output = await s.ctx.processM3U8(BASE, AD, s.realFetch);
@@ -747,7 +830,7 @@ test('an aged warm playlist cannot suppress a fresh foreground media request', a
 test('a recent warm playlist without a newer segment still refreshes media', async () => {
     const s = setup({ mobile_feed: { clean: true, seq: 120 } });
     await s.ctx.processM3U8(BASE, live(100, 'main', 14), s.realFetch);
-    const key = target.Resolution + '/' + target.FrameRate + '/' + s.ctx.videoCodecFamily(target.Codecs);
+    const key = s.ctx.backupQualityKey(target);
     s.info.DirectSnapshots[key] = { observed: Date.now(),
         backup: { type: 'mobile_feed', variant: target, playlist: s.hls.parse(live(100, 'old', 14), BASE) } };
     const output = await s.ctx.processM3U8(BASE, AD, s.realFetch);
@@ -756,12 +839,39 @@ test('a recent warm playlist without a newer segment still refreshes media', asy
 });
 test('fresh advancing warm media avoids a redundant foreground search', async () => {
     const s = setup();
-    const key = target.Resolution + '/' + target.FrameRate + '/' + s.ctx.videoCodecFamily(target.Codecs);
+    const key = s.ctx.backupQualityKey(target);
     s.info.DirectSnapshots[key] = { observed: Date.now(),
         backup: { type: 'popout', variant: target, playlist: s.hls.parse(live(120, 'warm', 14), BASE) } };
     const output = await s.ctx.processM3U8(BASE, AD, s.realFetch);
     assert(output.includes('warm120.ts'));
     assert.equal(s.requests.length, 0);
+});
+test('an ad break checks for Source quality before committing a warmed lower-resolution feed', async () => {
+    const s = setup({ mobile_feed: { clean: true, variants: [{ res: '640x360', fps: 30 }] }, popout: { clean: true } });
+    const key = s.ctx.backupQualityKey(target);
+    const lower = { ...target, Area: 640 * 360, Resolution: '640x360', FrameRate: 30 };
+    const warm = { type: 'mobile_feed', variant: lower, playlist: s.hls.parse(live(100, 'low'), BASE) };
+    s.info.DirectSnapshots[key] = { observed: Date.now(), backup: warm };
+    s.info.BackupPlaybackByQuality[key] = { activeType: 'mobile_feed', lastResult: warm, resultAt: Date.now() };
+    const result = await s.ctx.processM3U8(BASE, AD, s.realFetch);
+    assert(result.includes('popout100.ts'));
+    assert(!result.includes('low100.ts'));
+    assert.equal(s.messages.at(-1).resolution, target.Resolution);
+});
+test('an ad break can prioritize Source in an already running warm probe', async () => {
+    const s = setup({ mobile_feed: { clean: true, variants: [{ res: '640x360', fps: 30 }] }, popout: { clean: true } });
+    s.info.BackupPlaybackByQuality[s.ctx.backupQualityKey(target)] = { activeType: 'mobile_feed' };
+    const originalToken = s.ctx.getAccessToken;
+    let continueMobile;
+    s.ctx.getAccessToken = async (login, type) => {
+        if (type === 'mobile_feed') await new Promise(resolve => { continueMobile = resolve; });
+        return originalToken(login, type);
+    };
+    const warm = s.ctx.findBackupStream(s.info, target, s.realFetch);
+    const ad = s.ctx.processM3U8(BASE, AD, s.realFetch);
+    continueMobile();
+    assert.equal((await warm).type, 'popout');
+    assert.match(await ad, /popout100\.ts/);
 });
 test('backup media bypasses HTTP caches while retaining request cancellation', async () => {
     const s = setup(); let options;
