@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch CleanFeed
 // @namespace    twitch-direct-session-browser-port
-// @version      1.2.1
+// @version      1.2.2
 // @downloadURL  https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @updateURL    https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @homepageURL  https://github.com/MrCool-888/twitch-cleanfeed
@@ -65,9 +65,11 @@
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
-    const directAdStatus = { version: '1.2.1', playlist: 'waiting', clientAdGate: 'checking',
+    const directAdStatus = { version: '1.2.2', playlist: 'waiting', clientAdGate: 'checking',
         channel: null, context: null, resolution: null, frameRate: null, reason: null, updatedAt: null };
     let directAdBannerTimer = null;
+    let startupRetryTimer = 0, startupRetryChannel = null;
+    const startupRetriedChannels = new Set();
     window.twitchCleanFeedStatus = () => ({ ...directAdStatus, probes: { ...directAdStatus.probes } });
     window.twitchDirectStatus = window.twitchCleanFeedStatus; // Compatibility with existing console instructions.
     // Configuration and state shared between window and worker scopes
@@ -85,6 +87,7 @@
         scope.StrictAdBlocking = true;
         scope.StrictAdPollMs = 2000;
         scope.StrictAdWaitLimitMs = 90000;
+        scope.StartupRetryDelayMs = 45000;
         scope.FastAutoplayFirstTry = false;
         scope.BackupSwapFirst = true;
         scope.DisableAdSpoofing = true;
@@ -154,7 +157,7 @@
             AdBreakGeneration: 0, PinnedBackupPlayerType: null, ActiveBackupPlayerType: null,
             LastPlayerReload: 0, DirectLanes: Object.create(null), DirectSnapshots: Object.create(null),
             DirectWatchTarget: null, DirectWarmTimer: 0, DirectWarmRunning: false,
-            DirectProbeStatus: Object.create(null)
+            DirectProbeStatus: Object.create(null), HasPublishedMedia: false
         };
     }
     function maskAsNative(fn, name) {
@@ -452,6 +455,7 @@
                         playerBufferState.activeBackupPlayerType = e.data.activeBackupPlayerType || null;
                         if (backupChanged) playerBufferState.lastBackupSwitchAt = Date.now();
                         updateAdblockBanner(e.data);
+                        updateStartupRecovery(e.data);
                         // Track backup stream switches (start and end of ad break)
                         if (e.data.hasAds !== !!playerBufferState.inAdBreak) {
                             playerBufferState.lastBackupSwitchAt = Date.now();
@@ -569,9 +573,12 @@
                                 const encodingsM3u8 = await response.text();
                                 const serverTime = getServerTimeFromM3u8(encodingsM3u8);
                                 let streamInfo = StreamInfos[channelName];
-                                const cachedNativeUrl = streamInfo?.EncodingsM3U8?.match(/^https?:[^\r\n ]+/m)?.[0];
-                                if (cachedNativeUrl && await fetchBackupText(realFetch, cachedNativeUrl, BackupRequestTimeoutMs).catch(() => null) === null) {
-                                    // The cached encodings are dead (the stream probably restarted)
+                                const mediaUrls = encodingsM3u8.match(/^https?:[^\r\n ]+/gm) || [];
+                                if (streamInfo && mediaUrls.some(mediaUrl => StreamInfosByUrl[mediaUrl] !== streamInfo)) {
+                                    // A fresh master starts a different playlist session even if the old URLs still answer.
+                                    for (const oldUrl in StreamInfosByUrl) {
+                                        if (StreamInfosByUrl[oldUrl] === streamInfo) delete StreamInfosByUrl[oldUrl];
+                                    }
                                     streamInfo = null;
                                 }
                                 if (streamInfo == null || streamInfo.EncodingsM3U8 == null) {
@@ -1424,7 +1431,7 @@
     function reportDirectAdStatus(info, target, status, type = null, variant = null, reason = null) {
         postMessage({ key: 'UpdateAdBlockBanner', hasAds: info.IsShowingAd,
             status, channel: info.ChannelName, reason,
-            strict: StrictAdBlocking, probes: { ...info.DirectProbeStatus },
+            strict: StrictAdBlocking, startup: !info.HasPublishedMedia, probes: { ...info.DirectProbeStatus },
             activeBackupPlayerType: type,
             resolution: (variant || target)?.Resolution || null,
             frameRate: (variant || target)?.FrameRate || null,
@@ -1481,7 +1488,12 @@
                 const error = new Error('Playback session replaced'); error.name = 'AbortError'; throw error;
             }
             const output = await processDirectPlaylist(url, nativeText, realFetch);
-            if (!StrictAdBlocking || !DirectHls.parse(output, url, !!info).ads) return output;
+            if (!StrictAdBlocking) return output;
+            const playlist = DirectHls.parse(output, url, !!info);
+            if (!playlist.ads) {
+                if (info && playlist.segments.length) info.HasPublishedMedia = true;
+                return output;
+            }
             // No detected ad playlist crosses this boundary in strict mode.
             // Waiting cannot create a live feed when Twitch supplies only ads.
             if (Date.now() - started >= StrictAdWaitLimitMs) {
@@ -1841,6 +1853,25 @@
             directAdBannerTimer = null;
         }, 12000);
     }
+    function updateStartupRecovery(data) {
+        const channel = data.channel;
+        const startupAd = channel && data.strict && data.startup && data.hasAds && data.status !== 'replaced';
+        if (!startupAd || channel !== startupRetryChannel) {
+            clearTimeout(startupRetryTimer);
+            startupRetryTimer = 0;
+            startupRetryChannel = null;
+        }
+        if (!startupAd || data.status !== 'waiting' || startupRetryTimer || startupRetriedChannels.has(channel)) return;
+        startupRetryChannel = channel;
+        startupRetryTimer = setTimeout(() => {
+            startupRetryTimer = 0;
+            const active = location.hostname === 'player.twitch.tv' ? new URLSearchParams(location.search).get('channel') : location.pathname.split('/')[1];
+            const video = getPlayerVideoElement();
+            if (active?.toLowerCase() !== channel || !video || video.currentTime > 0 || video.readyState >= 2 || playerBufferState.userPauseIntent) return;
+            startupRetriedChannels.add(channel);
+            doTwitchPlayerTask(false, true, 'startup-recovery');
+        }, StartupRetryDelayMs);
+    }
     // Traverse React's fiber tree to find Twitch's player and player state instances
     function getPlayerAndState() {
         function findReactNode(root, constraint) {
@@ -1992,6 +2023,7 @@
             return;
         }
         const restoresQuality = reloadKind === 'quality-restore' || reloadKind === 'post-ad-flush';
+        const startupRecovery = reloadKind === 'startup-recovery';
         // All emergency reload paths share a cooldown, including worker requests.
         if (isReload && !restoresQuality && playerBufferState.lastReloadAt &&
             Date.now() - playerBufferState.lastReloadAt < Math.max(15000, ReloadCooldownSeconds * 1000)) {
@@ -2056,7 +2088,7 @@
                     if (currentQualityLS !== null) localStorage.setItem(lsKeyQuality, currentQualityLS);
                     else localStorage.removeItem(lsKeyQuality);
                 }
-                if (!restoresQuality && player?.core?.state?.quality?.group) {
+                if (!restoresQuality && !startupRecovery && player?.core?.state?.quality?.group) {
                     localStorage.setItem(lsKeyQuality, JSON.stringify({default:player.core.state.quality.group}));
                 }
             } catch {}
@@ -2068,14 +2100,14 @@
             // Hard reload for 'early' (mid-break escape — fresh session gets new ad-decision bucket).
             // Soft reload for 'post-ad' (smooth transition, no black screen teardown).
             // Apple touch devices: force soft — a new media instance needs a user tap to resume (black-screen + play icon).
-            const hardReload = ['early', 'post-ad-flush', 'codec-fallback'].includes(reloadKind) && !iosSoftReload;
+            const hardReload = (startupRecovery || ['early', 'post-ad-flush', 'codec-fallback'].includes(reloadKind)) && !iosSoftReload;
             // Decoupled from hardReload on purpose. The iOS downgrade below exists to keep the
             // media element user-gesture-blessed, which only requires skipping the new media
             // instance — not the token refresh. An 'early' reload after an autoplay commit
             // depends on refreshAccessToken to leave the autoplay-scoped 360p variant ladder;
             // without it an iOS user stays pinned at 360p, since 'early' is always downgraded
             // here and 'post-ad' is soft by definition, so nothing refreshes the token again.
-            const refreshToken = reloadKind === 'early' || restoresQuality;
+            const refreshToken = startupRecovery || reloadKind === 'early' || restoresQuality;
             if (reloadKind === 'early' && iosSoftReload) {
                 console.log('[DIRECT] iOS/iPadOS: downgrading hard reload to soft — keeps media element user-gesture-blessed (avoids black-screen + play-icon stall); access-token refresh is retained, so Source quality can still be restored. Opt-out: twitchAdSolutions_iosSoftReload=false');
             }

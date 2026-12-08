@@ -356,6 +356,28 @@ test('the worker routes Request and URL playlists through the same ad checks as 
     assert.equal(await (await s.ctx.fetch(segment)).text(), AD);
     assert.equal(calls.at(-1).input, segment);
 });
+test('a fresh Twitch master replaces the previous live session for the same channel', async () => {
+    const s = setup();
+    const address = 'https://usher.ttvnw.net/api/channel/hls/test.m3u8';
+    delete s.ctx.StreamInfos.test;
+    let response = master('old');
+    s.ctx.fetch = async input => new Response(String(input).startsWith(address) ? response : AD);
+    vm.runInContext(['hookWorkerFetch', 'getServerTimeFromM3u8', 'replaceServerTimeInM3u8'].map(fn).join('\n'), s.ctx);
+    s.ctx.hookWorkerFetch();
+    assert.equal(await (await s.ctx.fetch(address + '?p=1')).text(), response);
+    const old = s.ctx.StreamInfos.test;
+    const oldUrl = old.ResolutionList[0].Url;
+
+    response = master('new');
+    assert.equal(await (await s.ctx.fetch(address + '?p=2')).text(), response);
+    assert.notEqual(s.ctx.StreamInfos.test, old);
+    assert.equal(s.ctx.StreamInfosByUrl[oldUrl], undefined);
+    const current = s.ctx.StreamInfos.test;
+    assert.equal(s.ctx.StreamInfosByUrl[current.ResolutionList[0].Url], current);
+
+    assert.equal(await (await s.ctx.fetch(address + '?p=3')).text(), response);
+    assert.equal(s.ctx.StreamInfos.test, current);
+});
 test('cancelling a Request stops the worker waiting on a clean playlist', async () => {
     const s = setup(), controller = new AbortController();
     s.ctx.StrictAdBlocking = true;
@@ -409,6 +431,45 @@ test('strict wait banner accurately describes withholding rather than native pla
     s.ctx.updateAdblockBanner({ status: 'waiting', hasAds: true, strict: true, probes: { popout: { state: 'backup-has-ads' } } });
     assert.match(s.notice().textContent, /Ads withheld.*waiting for clean/);
     assert.equal(s.ctx.directAdStatus.probes.popout.state, 'backup-has-ads');
+});
+test('a stalled startup gets one player retry even after its original playlist request stops', () => {
+    const s = setup(), timers = new Map(), calls = [];
+    let next = 0;
+    Object.assign(s.ctx, { location: { hostname: 'www.twitch.tv', pathname: '/test' },
+        startupRetryTimer: 0, startupRetryChannel: null, startupRetriedChannels: new Set(),
+        getPlayerVideoElement: () => ({ currentTime: 0, readyState: 0 }), playerBufferState: {},
+        doTwitchPlayerTask: (...args) => calls.push(args),
+        setTimeout: handler => { timers.set(++next, handler); return next; }, clearTimeout: id => timers.delete(id) });
+    vm.runInContext(fn('updateStartupRecovery'), s.ctx);
+    const waiting = { channel: 'test', strict: true, startup: true, status: 'waiting', hasAds: true };
+    s.ctx.updateStartupRecovery(waiting);
+    s.ctx.updateStartupRecovery({ ...waiting, status: 'searching' });
+    s.ctx.updateStartupRecovery(waiting);
+    assert.equal(timers.size, 1);
+    const [timeout] = timers.values();
+    timers.clear();
+    timeout();
+    assert.deepEqual(calls, [[false, true, 'startup-recovery']]);
+    s.ctx.updateStartupRecovery(waiting);
+    assert.equal(timers.size, 0);
+});
+test('startup recovery cancels for playable media and ignores a tab that has moved on', () => {
+    const s = setup(), timers = new Map(), calls = [];
+    let next = 0;
+    Object.assign(s.ctx, { location: { hostname: 'www.twitch.tv', pathname: '/test' },
+        startupRetryTimer: 0, startupRetryChannel: null, startupRetriedChannels: new Set(),
+        getPlayerVideoElement: () => ({ currentTime: 0, readyState: 0 }), playerBufferState: {},
+        doTwitchPlayerTask: (...args) => calls.push(args),
+        setTimeout: handler => { timers.set(++next, handler); return next; }, clearTimeout: id => timers.delete(id) });
+    vm.runInContext(fn('updateStartupRecovery'), s.ctx);
+    const waiting = { channel: 'test', strict: true, startup: true, status: 'waiting', hasAds: true };
+    s.ctx.updateStartupRecovery(waiting);
+    s.ctx.updateStartupRecovery({ ...waiting, status: 'replaced' });
+    assert.equal(timers.size, 0);
+    s.ctx.updateStartupRecovery(waiting);
+    s.ctx.location.pathname = '/other';
+    [...timers.values()][0]();
+    assert.deepEqual(calls, []);
 });
 test('relative media and map URLs resolve to the observed Twitch CDN', () => {
     const s = setup(), p = s.hls.parse(live(10, 'main', 1, null, 'init.mp4'), BASE);

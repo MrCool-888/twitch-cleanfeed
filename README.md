@@ -24,6 +24,8 @@ Version 1.2.0 detects Twitch's current Amazon and DCM creative labels and ad sou
 
 Version 1.2.1 resumes when Twitch's dated markers and complete segments confirm that live video has returned. Old ad entries can stay in the rolling playlist after that point. CleanFeed checks for the selected Source quality before using a warmed lower-resolution backup. It also tries Twitch's full-quality PlayStation feed for ads soon after opening a channel.
 
+Version 1.2.2 requests a fresh playback session once if an ad hold prevents the player from starting for about 45 seconds. When Twitch provides a new master playlist, CleanFeed uses its new media URLs.
+
 Need help or want the technical details? Expand the guide below.
 
 <details>
@@ -53,7 +55,7 @@ Version 1.1.0 accepts the generic trigger. It continues to detect actual stitche
 
 When an ad is detected, the script first tries clean compatible direct streams. If those searches fail, it **withholds the detected ad playlist** and polls for clean content instead of returning the original ad playlist.
 
-The banner says **Ads withheld — waiting for clean live content** while waiting. Playback can buffer or pause if Twitch supplies no clean compatible stream. A request waits at most 90 seconds, then rejects rather than returning its detected ad playlist; Twitch may show a player/network error or retry. Navigation/request cancellation stops the wait.
+The banner says **Ads withheld — waiting for clean live content** while waiting. Playback can buffer or pause if Twitch supplies no clean compatible stream. The player gets one automatic startup retry for each channel per page load. Individual playlist requests have a 90-second wait limit. Navigation or request cancellation stops the pending request.
 
 Strict mode governs media playlists the script intercepts and identifies as ads. It cannot guarantee that every separate client-side ad path is prevented or that a new unknown ad format will be recognized. The Android patch's native authentication/token service and native eligibility hooks cannot be installed directly in a browser. Its source also returns original media when no safe backup exists; this browser's default strict fallback intentionally differs.
 
@@ -114,7 +116,9 @@ If `twitchCleanFeedStatus is not a function`, first verify the latest version is
 
 ### Validation
 
-75 automated tests passed with Node.js 24. Coverage includes current creative labels, ad prefetch rejection, anonymous backup requests, strict waiting and cancellation, worker initialization, Source-quality selection, post-ad recovery and page-refresh audio restoration.
+78 automated tests passed with Node.js 24. Coverage includes current creative labels, ad prefetch rejection, anonymous backup requests, strict waiting and cancellation, fresh playback sessions, the bounded startup retry, Source-quality selection, post-ad recovery and page-refresh audio restoration.
+
+In an isolated Helium session on Jynxzi, a simulated startup ad hold triggered one fresh playlist request after the 45-second retry delay. Playback started at 1080p60 Source once live media was available.
 
 Replays of two December 2026 Twitch ad breaks withheld 88 playlist responses containing ad URLs and resumed when clean media returned. Each included an early ad-prefetch poll, which was also checked with a clean backup present. Live anonymous checks found playable 360p picture-by-picture media and rejected a picture-by-picture playlist carrying ads. [December ad break fixtures](https://github.com/ryanbr/TwitchAdSolutions/tree/v68.5.112/tests/fixtures)
 
