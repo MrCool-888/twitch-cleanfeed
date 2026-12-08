@@ -405,6 +405,25 @@ test('strict mode withholds detected ads until clean native content arrives', as
     assert(s.messages.some(message => message.status === 'waiting'));
     assert.equal(s.messages.at(-1).status, 'native');
 });
+test('strict mode holds an advancing ad break past the wait limit and releases the same session', async () => {
+    const s = setup();
+    const start = Date.parse('2026-12-08T20:00:00Z');
+    let now = start, polls = 0;
+    s.ctx.StrictAdBlocking = true;
+    s.ctx.Date = { now: () => now, parse: Date.parse };
+    s.ctx.directWaitDelay = async ms => { now += ms; };
+    const adPoll = () => `#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n` +
+        `#EXT-X-PROGRAM-DATE-TIME:${new Date(start + polls * 2000).toISOString()}\n#EXTINF:2,DCM|sample\ncreative.ts\n`;
+    const fetch = async (url, options) => url !== BASE ? s.realFetch(url, options) :
+        new Response(++polls < 50 ? adPoll() : live(500));
+
+    const output = await s.ctx.processM3U8(BASE, adPoll(), fetch);
+    assert(now - start > s.ctx.StrictAdWaitLimitMs);
+    assert(s.messages.some(message => message.status === 'waiting' && message.adProgress));
+    assert.equal(s.ctx.StreamInfos.test, s.info);
+    assert(!output.includes('creative.ts'));
+    assert(output.includes('main500.ts'));
+});
 test('strict mode rejects after its wait limit rather than returning the ad playlist', async () => {
     const s = setup();
     s.ctx.StrictAdBlocking = true; s.ctx.StrictAdPollMs = 1; s.ctx.StrictAdWaitLimitMs = 12;
@@ -446,6 +465,12 @@ test('a stalled startup gets one player retry even after its original playlist r
     s.ctx.updateStartupRecovery({ ...waiting, status: 'searching' });
     s.ctx.updateStartupRecovery(waiting);
     assert.equal(timers.size, 1);
+    const originalTimeout = next;
+    s.ctx.updateStartupRecovery({ ...waiting, adProgress: true });
+    assert.equal(timers.size, 1);
+    assert(!timers.has(originalTimeout));
+    s.ctx.updateStartupRecovery(waiting);
+    assert.equal(next, originalTimeout + 1);
     const [timeout] = timers.values();
     timers.clear();
     timeout();

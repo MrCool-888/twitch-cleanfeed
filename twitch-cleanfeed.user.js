@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch CleanFeed
 // @namespace    twitch-direct-session-browser-port
-// @version      1.2.2
+// @version      1.2.3
 // @downloadURL  https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @updateURL    https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @homepageURL  https://github.com/MrCool-888/twitch-cleanfeed
@@ -65,7 +65,7 @@
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
-    const directAdStatus = { version: '1.2.2', playlist: 'waiting', clientAdGate: 'checking',
+    const directAdStatus = { version: '1.2.3', playlist: 'waiting', clientAdGate: 'checking',
         channel: null, context: null, resolution: null, frameRate: null, reason: null, updatedAt: null };
     let directAdBannerTimer = null;
     let startupRetryTimer = 0, startupRetryChannel = null;
@@ -1428,9 +1428,9 @@
     function directSessionIsActive(info) {
         return StreamInfos[info.ChannelName] === info && Date.now() - info.LastSeenAt < 12000;
     }
-    function reportDirectAdStatus(info, target, status, type = null, variant = null, reason = null) {
+    function reportDirectAdStatus(info, target, status, type = null, variant = null, reason = null, adProgress = false) {
         postMessage({ key: 'UpdateAdBlockBanner', hasAds: info.IsShowingAd,
-            status, channel: info.ChannelName, reason,
+            status, channel: info.ChannelName, reason, adProgress,
             strict: StrictAdBlocking, startup: !info.HasPublishedMedia, probes: { ...info.DirectProbeStatus },
             activeBackupPlayerType: type,
             resolution: (variant || target)?.Resolution || null,
@@ -1479,6 +1479,7 @@
     async function processM3U8(url, textStr, realFetch, options = {}, request = url) {
         const started = Date.now(), info = StreamInfosByUrl[url], target = info?.Urls[url];
         const signal = options?.signal === undefined ? request?.signal : options.signal;
+        const timeLeft = () => Math.max(started, info?.DirectLanes[url]?.adHold?.at ?? 0) + StrictAdWaitLimitMs - Date.now();
         let nativeText = textStr;
         for (;;) {
             if (signal?.aborted) {
@@ -1490,22 +1491,35 @@
             const output = await processDirectPlaylist(url, nativeText, realFetch);
             if (!StrictAdBlocking) return output;
             const playlist = DirectHls.parse(output, url, !!info);
+            const lane = info?.DirectLanes[url];
             if (!playlist.ads) {
                 if (info && playlist.segments.length) info.HasPublishedMedia = true;
+                if (lane) lane.adHold = null;
                 return output;
+            }
+            // Twitch may number a preroll from zero while publishing new dated segments.
+            // Keep its session through the break so a fresh session cannot start another ad.
+            const date = playlist.segments.findLast(segment => segment.date >= 0)?.date ?? -1;
+            const sequence = playlist.mediaSequence !== null && playlist.segments.length ?
+                playlist.mediaSequence + playlist.segments.length - 1 : -1;
+            const prior = lane?.adHold;
+            const adProgress = !!(lane && playlist.supported && !playlist.ended &&
+                (date > (prior?.date ?? -1) || sequence > (prior?.sequence ?? -1)));
+            if (adProgress) {
+                lane.adHold = { date: Math.max(date, prior?.date ?? -1),
+                    sequence: Math.max(sequence, prior?.sequence ?? -1), at: Date.now() };
             }
             // No detected ad playlist crosses this boundary in strict mode.
             // Waiting cannot create a live feed when Twitch supplies only ads.
-            if (Date.now() - started >= StrictAdWaitLimitMs) {
+            if (timeLeft() <= 0) {
                 if (info) reportDirectAdStatus(info, target, 'waiting', null, null, 'Clean-content wait timed out');
                 throw new Error('No clean live content available; detected ad playlist withheld');
             }
-            if (info) reportDirectAdStatus(info, target, 'waiting', null, null, 'Detected ad playlist withheld; retrying clean sources');
-            await directWaitDelay(Math.min(StrictAdPollMs, StrictAdWaitLimitMs - (Date.now() - started)), signal);
+            if (info) reportDirectAdStatus(info, target, 'waiting', null, null, 'Detected ad playlist withheld; retrying clean sources', adProgress);
+            await directWaitDelay(Math.min(StrictAdPollMs, timeLeft()), signal);
             if (info) info.LastSeenAt = Date.now();
             try {
-                nativeText = await fetchBackupText(realFetch, request,
-                    Math.min(BackupRequestTimeoutMs, Math.max(1, StrictAdWaitLimitMs - (Date.now() - started))), { ...options, signal });
+                nativeText = await fetchBackupText(realFetch, request, Math.min(BackupRequestTimeoutMs, Math.max(1, timeLeft())), { ...options, signal });
             } catch (error) {
                 if (signal?.aborted) throw error;
                 if (info) reportDirectAdStatus(info, target, 'waiting', null, null, 'Native playlist refresh failed; retrying');
@@ -1861,7 +1875,8 @@
             startupRetryTimer = 0;
             startupRetryChannel = null;
         }
-        if (!startupAd || data.status !== 'waiting' || startupRetryTimer || startupRetriedChannels.has(channel)) return;
+        if (!startupAd || data.status !== 'waiting' || startupRetriedChannels.has(channel) || (startupRetryTimer && !data.adProgress)) return;
+        clearTimeout(startupRetryTimer);
         startupRetryChannel = channel;
         startupRetryTimer = setTimeout(() => {
             startupRetryTimer = 0;
