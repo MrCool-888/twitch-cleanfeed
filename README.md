@@ -28,6 +28,8 @@ Version 1.2.2 requests a fresh playback session once if an ad hold prevents the 
 
 Version 1.2.3 keeps polling the same session while Twitch publishes new segments during an ad break. A startup retry now requires 45 seconds without playlist progress, so CleanFeed can resume live video without restarting a break that is still advancing.
 
+Version 1.2.4 also retries a player that stops receiving playlists during a midstream ad hold. The retry preserves the selected quality and runs once per stall. The player can recover again after clean playback has resumed.
+
 Need help or want the technical details? Expand the guide below.
 
 <details>
@@ -57,7 +59,7 @@ Version 1.1.0 accepts the generic trigger. It continues to detect actual stitche
 
 When an ad is detected, the script first tries clean compatible direct streams. If those searches fail, it **withholds the detected ad playlist** and polls for clean content instead of returning the original ad playlist.
 
-The banner says **Ads withheld — waiting for clean live content** while waiting. Playback can buffer or pause if Twitch supplies no clean compatible stream. The player gets one automatic startup retry for each channel per page load after 45 seconds without progress. Individual playlist requests time out after 90 seconds without progress. Navigation or request cancellation stops the pending request.
+The banner says **Ads withheld — waiting for clean live content** while waiting. Playback can buffer or pause if Twitch supplies no clean compatible stream. CleanFeed retries the player once if the playlist stops progressing for 45 seconds and the player is stuck. This also covers an ad break that interrupts active playback. Individual playlist requests time out after 90 seconds without progress. Navigation or request cancellation stops the pending request.
 
 Strict mode governs media playlists the script intercepts and identifies as ads. It cannot guarantee that every separate client-side ad path is prevented or that a new unknown ad format will be recognized. The Android patch's native authentication/token service and native eligibility hooks cannot be installed directly in a browser. Its source also returns original media when no safe backup exists; this browser's default strict fallback intentionally differs.
 
@@ -118,7 +120,9 @@ If `twitchCleanFeedStatus is not a function`, first verify the latest version is
 
 ### Validation
 
-79 automated tests passed with Node.js 24. Coverage includes current creative labels, ad prefetch rejection, anonymous backup requests, advancing ad breaks, strict waiting and cancellation, fresh playback sessions, the bounded startup retry, Source-quality selection, post-ad recovery and page-refresh audio restoration.
+80 automated tests passed with Node.js 24. Coverage includes current creative labels, ad prefetch rejection, anonymous backup requests, advancing ad breaks, strict waiting and cancellation, fresh playback sessions, startup and midstream recovery, Source-quality selection and page-refresh audio restoration.
+
+A signed-in Helium test on Jynxzi reproduced a midstream stall on v1.2.3. Twitch stopped requesting playlists and disabled Play. In a controlled reproduction with v1.2.4, the same signed-in player requested one fresh session at the 45-second timeout and resumed at 1080p60 Source.
 
 An anonymous Helium test of v1.2.2 on Jynxzi encountered a startup ad break on the main feed and all five backups. In v1.2.3, a simulated advancing break continued past 90 seconds and recovered at 1080p60 Source on the original session. A simulated frozen playlist triggered one fresh session and also recovered at 1080p60.
 

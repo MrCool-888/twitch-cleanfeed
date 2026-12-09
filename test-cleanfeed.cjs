@@ -455,46 +455,80 @@ test('a stalled startup gets one player retry even after its original playlist r
     const s = setup(), timers = new Map(), calls = [];
     let next = 0;
     Object.assign(s.ctx, { location: { hostname: 'www.twitch.tv', pathname: '/test' },
-        startupRetryTimer: 0, startupRetryChannel: null, startupRetriedChannels: new Set(),
+        adHoldRetryTimer: 0, adHoldRetryChannel: null, adHoldRetriedChannels: new Set(),
         getPlayerVideoElement: () => ({ currentTime: 0, readyState: 0 }), playerBufferState: {},
         doTwitchPlayerTask: (...args) => calls.push(args),
         setTimeout: handler => { timers.set(++next, handler); return next; }, clearTimeout: id => timers.delete(id) });
-    vm.runInContext(fn('updateStartupRecovery'), s.ctx);
+    vm.runInContext(fn('updateAdHoldRecovery'), s.ctx);
     const waiting = { channel: 'test', strict: true, startup: true, status: 'waiting', hasAds: true };
-    s.ctx.updateStartupRecovery(waiting);
-    s.ctx.updateStartupRecovery({ ...waiting, status: 'searching' });
-    s.ctx.updateStartupRecovery(waiting);
+    s.ctx.updateAdHoldRecovery(waiting);
+    s.ctx.updateAdHoldRecovery({ ...waiting, status: 'searching' });
+    s.ctx.updateAdHoldRecovery(waiting);
     assert.equal(timers.size, 1);
     const originalTimeout = next;
-    s.ctx.updateStartupRecovery({ ...waiting, adProgress: true });
+    s.ctx.updateAdHoldRecovery({ ...waiting, adProgress: true });
     assert.equal(timers.size, 1);
     assert(!timers.has(originalTimeout));
-    s.ctx.updateStartupRecovery(waiting);
+    s.ctx.updateAdHoldRecovery(waiting);
     assert.equal(next, originalTimeout + 1);
     const [timeout] = timers.values();
     timers.clear();
     timeout();
-    assert.deepEqual(calls, [[false, true, 'startup-recovery']]);
-    s.ctx.updateStartupRecovery(waiting);
+    assert.deepEqual(calls, [[false, true, 'ad-hold-recovery']]);
+    s.ctx.updateAdHoldRecovery(waiting);
     assert.equal(timers.size, 0);
 });
 test('startup recovery cancels for playable media and ignores a tab that has moved on', () => {
     const s = setup(), timers = new Map(), calls = [];
     let next = 0;
     Object.assign(s.ctx, { location: { hostname: 'www.twitch.tv', pathname: '/test' },
-        startupRetryTimer: 0, startupRetryChannel: null, startupRetriedChannels: new Set(),
+        adHoldRetryTimer: 0, adHoldRetryChannel: null, adHoldRetriedChannels: new Set(),
         getPlayerVideoElement: () => ({ currentTime: 0, readyState: 0 }), playerBufferState: {},
         doTwitchPlayerTask: (...args) => calls.push(args),
         setTimeout: handler => { timers.set(++next, handler); return next; }, clearTimeout: id => timers.delete(id) });
-    vm.runInContext(fn('updateStartupRecovery'), s.ctx);
+    vm.runInContext(fn('updateAdHoldRecovery'), s.ctx);
     const waiting = { channel: 'test', strict: true, startup: true, status: 'waiting', hasAds: true };
-    s.ctx.updateStartupRecovery(waiting);
-    s.ctx.updateStartupRecovery({ ...waiting, status: 'replaced' });
+    s.ctx.updateAdHoldRecovery(waiting);
+    s.ctx.updateAdHoldRecovery({ ...waiting, status: 'replaced' });
     assert.equal(timers.size, 0);
-    s.ctx.updateStartupRecovery(waiting);
+    s.ctx.updateAdHoldRecovery(waiting);
     s.ctx.location.pathname = '/other';
     [...timers.values()][0]();
     assert.deepEqual(calls, []);
+});
+test('a midstream ad hold recovers a disabled player after playlist polling stops', () => {
+    const s = setup(), calls = [];
+    let timeout = null;
+    const playButton = { disabled: false };
+    const video = { currentTime: 161, readyState: 2, paused: true,
+        closest: () => ({ querySelector: () => playButton }) };
+    Object.assign(s.ctx, { location: { hostname: 'www.twitch.tv', pathname: '/test' },
+        adHoldRetryTimer: 0, adHoldRetryChannel: null, adHoldRetriedChannels: new Set(),
+        getPlayerVideoElement: () => video, playerBufferState: { wasPlayingAtAdStart: false },
+        doTwitchPlayerTask: (...args) => calls.push(args),
+        setTimeout: handler => { timeout = handler; return 1; }, clearTimeout: () => { timeout = null; } });
+    vm.runInContext(fn('updateAdHoldRecovery'), s.ctx);
+    const waiting = { channel: 'test', strict: true, startup: false, status: 'waiting', hasAds: true };
+    const fire = () => { const pending = timeout; timeout = null; pending(); };
+
+    s.ctx.updateAdHoldRecovery(waiting);
+    assert.equal(timeout, null);
+    s.ctx.playerBufferState.wasPlayingAtAdStart = true;
+    s.ctx.updateAdHoldRecovery(waiting);
+    fire();
+    assert.equal(calls.length, 0);
+
+    playButton.disabled = true;
+    s.ctx.updateAdHoldRecovery(waiting);
+    fire();
+    assert.deepEqual(calls, [[false, true, 'ad-hold-recovery']]);
+    s.ctx.updateAdHoldRecovery(waiting);
+    assert.equal(timeout, null);
+
+    video.paused = false;
+    s.ctx.updateAdHoldRecovery({ ...waiting, status: 'native', hasAds: false });
+    s.ctx.updateAdHoldRecovery(waiting);
+    assert.equal(typeof timeout, 'function');
 });
 test('relative media and map URLs resolve to the observed Twitch CDN', () => {
     const s = setup(), p = s.hls.parse(live(10, 'main', 1, null, 'init.mp4'), BASE);
