@@ -2,7 +2,9 @@
 
 A browser userscript that tries to block Twitch ads while keeping stream quality high. Inspired by [twitch-patched](https://github.com/ryykitty/twitch-patched).
 
-**[Install the script](https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js)** · **[Download from Releases](https://github.com/MrCool-888/twitch-cleanfeed/releases/latest)**
+**[Install the script][install-script]** · **[Download from Releases](https://github.com/MrCool-888/twitch-cleanfeed/releases/latest)**
+
+[install-script]: https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/v1.2.6/twitch-cleanfeed.user.js
 
 ## Get started
 
@@ -39,7 +41,7 @@ Need help or want the technical details? Expand the guide below.
 <details>
 <summary><strong>Full guide: troubleshooting, settings, tests, and credits</strong></summary>
 
-[Install / download the userscript](https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js) · [License](./LICENSE) · [Attribution](./NOTICE)
+[Install / download the userscript][install-script] · [License](./LICENSE) · [Attribution](./NOTICE)
 
 Browser adaptation of [ryykitty/twitch-patched](https://github.com/ryykitty/twitch-patched/tree/ac1d3cbe090a482a256219938e6b77211319c95b), with quality-aware direct playback and strict handling of detected stream ads.
 
