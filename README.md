@@ -30,6 +30,8 @@ Version 1.2.3 keeps polling the same session while Twitch publishes new segments
 
 Version 1.2.4 also retries a player that stops receiving playlists during a midstream ad hold. The retry preserves the selected quality and runs once per stall. The player can recover again after clean playback has resumed.
 
+Version 1.2.5 blocks Twitch's separate video ads and stream-display ads even while the main playlist is clean or waiting. When Twitch reuses a hidden video element for live content, CleanFeed restores its original display and mute settings.
+
 Need help or want the technical details? Expand the guide below.
 
 <details>
@@ -120,7 +122,9 @@ If `twitchCleanFeedStatus is not a function`, first verify the latest version is
 
 ### Validation
 
-80 automated tests passed with Node.js 24. Coverage includes current creative labels, ad prefetch rejection, anonymous backup requests, advancing ad breaks, strict waiting and cancellation, fresh playback sessions, startup and midstream recovery, Source-quality selection and page-refresh audio restoration.
+81 automated tests passed with Node.js 24. Coverage includes standalone video ads, current creative labels, ad prefetch rejection, anonymous backup requests, advancing ad breaks, strict waiting and cancellation, fresh playback sessions, startup and midstream recovery, Source-quality selection and page-refresh audio restoration.
+
+In a signed-in preview on Jynxzi, v1.2.5 hid a separate test video and stream-display ad wrapper during a real playlist hold. The test video returned to its original display and mute settings when it changed to a live source. The main video element kept its settings.
 
 A signed-in Helium test on Jynxzi reproduced a midstream stall on v1.2.3. Twitch stopped requesting playlists and disabled Play. In a controlled reproduction with v1.2.4, the same signed-in player requested one fresh session at the 45-second timeout and resumed at 1080p60 Source.
 

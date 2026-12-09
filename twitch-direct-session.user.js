@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch CleanFeed
 // @namespace    twitch-direct-session-browser-port
-// @version      1.2.4
+// @version      1.2.5
 // @downloadURL  https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @updateURL    https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @homepageURL  https://github.com/MrCool-888/twitch-cleanfeed
@@ -65,7 +65,7 @@
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
-    const directAdStatus = { version: '1.2.4', playlist: 'waiting', clientAdGate: 'checking',
+    const directAdStatus = { version: '1.2.5', playlist: 'waiting', clientAdGate: 'checking',
         channel: null, context: null, resolution: null, frameRate: null, reason: null, updatedAt: null };
     let directAdBannerTimer = null;
     let adHoldRetryTimer = 0, adHoldRetryChannel = null;
@@ -1415,8 +1415,14 @@
         applyDirectBannerVisibility(root);
     }
     function startDirectBannerControls() {
+        const onVideo = event => {
+            if (event.target?.tagName === 'VIDEO') hideTwitchAdOverlays();
+        };
+        document.addEventListener('loadstart', onVideo, true);
+        document.addEventListener('play', onVideo, true);
         const attach = () => {
             try {
+                hideTwitchAdOverlays();
                 const root = document.querySelector('.video-player');
                 if (root) ensureDirectBannerControls(root);
             } catch {}
@@ -1766,63 +1772,45 @@
         }
         return null;
     }
-    // Hide Twitch's ad break / Turbo promo / stream display ad overlays when we're already blocking ads
+    // Standalone ads can play independently of the main playlist and its ad markers.
     function hideTwitchAdOverlays() {
-        if (!cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) return;
-        // Hide stream display ad (SDA) wrapper
         const sdaElements = document.querySelectorAll('[data-test-selector="sda-wrapper"]');
-        for (let i = 0; i < sdaElements.length; i++) {
-            if (!sdaElements[i].dataset.tasHidden) {
-                sdaElements[i].dataset.tasHidden = '';
-                sdaElements[i].style.setProperty('display', 'none', 'important');
-                if (!loggedSdaHide) {
-                    loggedSdaHide = true;
-                    console.log('[DIRECT] Hidden Twitch stream display ad');
-                }
-            }
+        for (const wrapper of sdaElements) wrapper.style.setProperty('display', 'none', 'important');
+        if (sdaElements.length && !loggedSdaHide) {
+            loggedSdaHide = true;
+            console.log('[DIRECT] Hidden Twitch stream display ad');
         }
         // Separate video-ad guard (mirrors GosuDRM/TTV-AB v12.0.1-12.0.8 — issue #249): since
         // July 2026 Twitch renders standalone <video> ad elements beside the player and in chat
         // — a second "player" with a Play-ad button. They are delivered outside the m3u8, so
         // neither segment stripping nor backup-swapping touches them.
-        // Matched ONLY on the Amazon ad-CDN host. That is the safety property: the live stream is
-        // fed by MediaSource and always carries a blob: URL, so the primary player can never match
-        // this test. The player-owned element is skipped as a second, independent guard.
-        // Muted + paused as well as hidden — a display:none <video> still plays audio (TTV-AB v12.0.7).
+        // Match the Amazon ad CDN and leave MediaSource video alone. The playback
+        // event can arrive before a separate ad has presented its first frame.
         const primaryVideo = playerForMonitoringBuffering?.player?.getHTMLVideoElement?.();
-        const allVideos = document.getElementsByTagName('video');
-        for (let i = 0; i < allVideos.length; i++) {
-            const vid = allVideos[i];
-            let adHost = '';
+        const hiddenVideos = hideTwitchAdOverlays.hiddenVideos ??= new WeakMap();
+        for (const vid of document.getElementsByTagName('video')) {
+            let host = '';
             try {
-                const vidSrc = vid.currentSrc || vid.getAttribute('src') || '';
-                if (vidSrc && !vidSrc.startsWith('blob:')) {
-                    const host = new URL(vidSrc, document.location.href).hostname.toLowerCase();
-                    if (host === 'media-amazon.com' || host.endsWith('.media-amazon.com')) {
-                        adHost = host;
-                    }
-                }
+                const source = vid.srcObject ? '' : vid.currentSrc || vid.getAttribute('src');
+                if (source) host = new URL(source, document.location.href).hostname.toLowerCase();
             } catch {}
-            if (adHost && vid !== primaryVideo) {
-                // Re-assert every tick rather than marking once: a React re-render can drop the
-                // inline style while keeping the element, and a one-shot marker would never re-hide it.
+            const saved = hiddenVideos.get(vid);
+            if ((host === 'media-amazon.com' || host.endsWith('.media-amazon.com')) && vid !== primaryVideo) {
+                if (!saved) {
+                    hiddenVideos.set(vid, { muted: vid.muted, display: vid.style.getPropertyValue('display'),
+                        priority: vid.style.getPropertyPriority('display') });
+                    console.log('[DIRECT] Hidden separate Twitch video ad (' + host + ')');
+                }
+                vid.dataset.tasAdHidden = '1';
                 vid.style.setProperty('display', 'none', 'important');
                 try { vid.muted = true; if (!vid.paused) vid.pause(); } catch {}
-                if (!vid.dataset.tasAdHidden) {
-                    // '1', not '': dataset returns the empty string as-is, which is falsy —
-                    // the dedup, the restore branch and getPlayerVideoElement() would all misread it.
-                    vid.dataset.tasAdHidden = '1';
-                    console.log('[DIRECT] Hidden separate Twitch video ad (' + adHost + ') — issue #249');
-                }
-            } else if (vid.dataset.tasAdHidden && !adHost) {
-                // Twitch RECYCLES <video> nodes: an element that held an ad can later be handed real
-                // content. Without this it would stay display:none + muted forever — invisible content.
-                // Deliberately not gated on the primary check, so an element promoted to primary is
-                // still restored. Mirrors TTV-AB v12.0.2 ("safely restores videos that Twitch reuses").
+            } else if (saved) {
+                // Twitch can reuse an ad element for live playback.
+                hiddenVideos.delete(vid);
                 delete vid.dataset.tasAdHidden;
-                vid.style.removeProperty('display');
-                try { vid.muted = false; } catch {}
-                console.log('[DIRECT] Restored recycled <video> — source is no longer an ad (#249)');
+                if (saved.display) vid.style.setProperty('display', saved.display, saved.priority);
+                else vid.style.removeProperty('display');
+                try { vid.muted = saved.muted; } catch {}
             }
         }
     }
@@ -1860,7 +1848,6 @@
         // Selecting a clean playlist is observable; successful video rendering
         // or a separate client-side ad is not proved by that selection.
         isActivelyStrippingAds = false;
-        if (data.status === 'replaced') hideTwitchAdOverlays();
         directAdBannerTimer = setTimeout(() => {
             notice.dataset.active = 'false';
             notice.style.display = 'none';

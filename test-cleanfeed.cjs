@@ -607,7 +607,7 @@ test('a late preroll search cannot overwrite newer native playback or status', a
 });
 
 function bannerSetup() {
-    const s = setup(), callbacks = new Map(); let sequence = 0, hidden = 0;
+    const s = setup(), callbacks = new Map(); let sequence = 0;
     s.ctx.directAdBannerTimer = null;
     function element() {
         return { isConnected: true, style: {}, dataset: {}, children: [], addEventListener() {}, setAttribute() {},
@@ -625,22 +625,18 @@ function bannerSetup() {
     s.ctx.document = { createElement: element };
     s.ctx.setTimeout = fn => { callbacks.set(++sequence, fn); return sequence; };
     s.ctx.clearTimeout = id => callbacks.delete(id);
-    s.ctx.hideTwitchAdOverlays = () => hidden++;
     vm.runInContext(['directBannerIsHidden', 'applyDirectBannerVisibility', 'ensureDirectBannerControls', 'updateAdblockBanner'].map(fn).join('\n'), s.ctx);
-    return { ...s, callbacks, notice: () => root.querySelector('.tas-adblock-overlay'), hidden: () => hidden };
+    return { ...s, callbacks, notice: () => root.querySelector('.tas-adblock-overlay') };
 }
 
 test('banner distinguishes searching, actual playlist replacement, and native fallback', () => {
     const s = bannerSetup();
     s.ctx.updateAdblockBanner({ status: 'searching', hasAds: true });
     assert.match(s.notice().textContent, /checking replacement/);
-    assert.equal(s.hidden(), 0);
     s.ctx.updateAdblockBanner({ status: 'fallback', hasAds: true });
     assert.match(s.notice().textContent, /no clean replacement; native playback/);
-    assert.equal(s.hidden(), 0);
     s.ctx.updateAdblockBanner({ status: 'replaced', hasAds: true, activeBackupPlayerType: 'popout', resolution: '1920x1080', frameRate: 60 });
     assert.match(s.notice().textContent, /Ad playlist replaced \(popout\).*1920x1080/);
-    assert.equal(s.hidden(), 1);
     assert(!s.notice().textContent.includes('Blocking ads'));
     assert.equal(s.callbacks.size, 1);
 });
@@ -655,6 +651,41 @@ test('banner hides on native content and expires when playlist messages stop', (
     assert.equal(s.notice().style.display, 'none');
     assert.equal(s.notice().textContent, '');
     assert.equal(s.ctx.directAdStatus.playlist, 'native');
+});
+
+test('standalone video ads are suppressed independently of playlist status', () => {
+    const s = setup(), listeners = new Map();
+    function video(currentSrc, muted) {
+        const style = new Map();
+        return { tagName: 'VIDEO', currentSrc, muted, paused: false, dataset: {}, getAttribute: () => null,
+            pause() { this.paused = true; },
+            style: { getPropertyValue: key => style.get(key)?.value || '', getPropertyPriority: key => style.get(key)?.priority || '',
+                setProperty: (key, value, priority) => style.set(key, { value, priority }), removeProperty: key => style.delete(key) } };
+    }
+    const primary = video('blob:https://www.twitch.tv/source', false);
+    const ad = video('https://video.media-amazon.com/creative.mp4', true);
+    const sda = { style: video('', true).style };
+    const videos = [primary];
+    ad.style.setProperty('display', 'block');
+    Object.assign(s.ctx, { cachedPlayerRootDiv: null, playerForMonitoringBuffering: null, loggedSdaHide: false,
+        document: { querySelector: () => null, querySelectorAll: () => [sda], getElementsByTagName: () => videos,
+            location: { href: 'https://www.twitch.tv/test' }, addEventListener: (name, handler) => listeners.set(name, handler) },
+        setInterval: () => 1 });
+    vm.runInContext(['hideTwitchAdOverlays', 'startDirectBannerControls'].map(fn).join('\n'), s.ctx);
+    s.ctx.startDirectBannerControls();
+    assert.equal(sda.style.getPropertyValue('display'), 'none');
+    videos.push(ad);
+    listeners.get('play')?.({ target: ad });
+    assert.equal(ad.style.getPropertyValue('display'), 'none');
+    assert(ad.paused && ad.muted && ad.dataset.tasAdHidden);
+    assert.equal(primary.paused, false);
+    assert.equal(primary.style.getPropertyValue('display'), '');
+
+    ad.srcObject = {};
+    listeners.get('loadstart')?.({ target: ad });
+    assert.equal(ad.style.getPropertyValue('display'), 'block');
+    assert.equal(ad.muted, true);
+    assert.equal(ad.dataset.tasAdHidden, undefined);
 });
 
 test('client-ad hook is rechecked after success and recovers when the manager resets', () => {
