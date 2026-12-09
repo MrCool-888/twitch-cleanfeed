@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch CleanFeed
 // @namespace    twitch-direct-session-browser-port
-// @version      1.2.5
+// @version      1.2.6
 // @downloadURL  https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @updateURL    https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @homepageURL  https://github.com/MrCool-888/twitch-cleanfeed
@@ -65,7 +65,7 @@
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
-    const directAdStatus = { version: '1.2.5', playlist: 'waiting', clientAdGate: 'checking',
+    const directAdStatus = { version: '1.2.6', playlist: 'waiting', clientAdGate: 'checking',
         channel: null, context: null, resolution: null, frameRate: null, reason: null, updatedAt: null };
     let directAdBannerTimer = null;
     let adHoldRetryTimer = 0, adHoldRetryChannel = null;
@@ -752,6 +752,8 @@
         } finally { clearTimeout(timer); callerSignal?.removeEventListener('abort', cancel); }
     }
     async function probeBackupType(info, type, target, realFetch, deadline, generation) {
+        const anonymousWeb = type === 'site-anonymous' || type === 'embed-anonymous';
+        const requestOptions = anonymousWeb ? { credentials: 'omit' } : undefined;
         const remaining = () => {
             const ms = Math.min(BackupRequestTimeoutMs, deadline - Date.now());
             if (ms <= 0) throw new Error('Backup search budget exhausted');
@@ -774,16 +776,21 @@
                         const payload = await tokenResponse.json();
                         const token = payload?.data?.streamPlaybackAccessToken || payload?.streamPlaybackAccessToken;
                         if (!token?.signature || !token?.value) throw new Error('Missing playback token');
-                        const masterUrl = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') +
-                            'channel/hls/' + info.ChannelName + '.m3u8' + info.UsherParams);
+                        const masterUrl = new URL('https://usher.ttvnw.net/api/' + (V2API || anonymousWeb ? 'v2/' : '') +
+                            'channel/hls/' + info.ChannelName + '.m3u8' + (anonymousWeb ? '' : info.UsherParams));
                         masterUrl.searchParams.set('sig', token.signature);
                         masterUrl.searchParams.set('token', token.value);
-                        if (type === 'picture-by-picture' || type === 'site-ps4') {
+                        if (anonymousWeb) {
+                            masterUrl.searchParams.set('player_type', type === 'site-anonymous' ? 'site' : 'embed');
+                            masterUrl.searchParams.set('allow_source', 'true');
+                            masterUrl.searchParams.set('allow_audio_only', 'true');
+                            masterUrl.searchParams.set('p', String(Math.floor(Math.random() * 1000000)));
+                        } else if (type === 'picture-by-picture' || type === 'site-ps4') {
                             masterUrl.searchParams.set('player_type', type === 'site-ps4' ? 'site' : type);
                             masterUrl.searchParams.set('play_session_id', crypto.randomUUID().replaceAll('-', ''));
                         }
                         probeStage = "master";
-                        const text = await fetchBackupText(realFetch, masterUrl.href, remaining());
+                        const text = await fetchBackupText(realFetch, masterUrl.href, remaining(), requestOptions);
                         if (info.AdBreakGeneration === generation) {
                             info.BackupEncodingsM3U8Cache[type] = text;
                             info.BackupMasterFetchedAt[type] = Date.now();
@@ -805,7 +812,7 @@
                 return null;
             }
             probeStage = "media";
-            const text = await fetchBackupText(realFetch, variant.Url, remaining());
+            const text = await fetchBackupText(realFetch, variant.Url, remaining(), requestOptions);
             if (info.AdBreakGeneration !== generation || !directSessionIsActive(info)) return null;
             const playlist = DirectHls.recoverLiveTail(DirectHls.parse(text, variant.Url, true), text);
             if (!playlist.supported || playlist.ads || playlist.ended || !playlist.segments.length ||
@@ -843,6 +850,7 @@
         const types = BackupPlayerTypes.filter(t => t !== exclude && t !== 'autoplay');
         const channelStartAd = info.IsShowingAd && Date.now() - info.StartedAt < 90000;
         if (channelStartAd && exclude !== 'site-ps4') types.unshift('site-ps4');
+        if (info.IsShowingAd) types.push(...['site-anonymous', 'embed-anonymous'].filter(type => type !== exclude));
         // Only a Source-capable type may be pinned ahead of the quality search.
         const pinned = info.PinnedBackupPlayerType;
         if (PinBackupPlayerType && ['mobile_feed', 'popout'].includes(pinned) && types.includes(pinned)) {
@@ -850,7 +858,7 @@
             types.unshift(pinned);
         }
         let best = null;
-        const batchSize = channelStartAd ? 3 : 2;
+        const batchSize = info.IsShowingAd ? types.length : 2;
         for (let i = 0; i < types.length && Date.now() < deadline; i += batchSize) {
             const probes = types.slice(i, i + batchSize).map(type =>
                 probeBackupType(info, type, target, realFetch, deadline, generation));
@@ -1633,13 +1641,17 @@
     }
     // Request a playback access token from Twitch GQL using the given player type
     function getAccessToken(channelName, playerType, timeoutMs = 5000) {
-        if (playerType === 'picture-by-picture') {
+        const anonymousWeb = playerType === 'site-anonymous' || playerType === 'embed-anonymous';
+        if (anonymousWeb || playerType === 'picture-by-picture') {
+            const platform = anonymousWeb ? 'web' : 'android';
+            const params = { platform, playerType: anonymousWeb ? playerType.replace(/-anonymous$/, '') : playerType };
+            if (anonymousWeb) params.playerBackend = 'mediaplayer';
             return gqlRequest({
                 operationName: 'StreamAccessTokenQuery',
-                variables: { channelName, params: { platform: 'android', playerType } },
+                variables: { channelName, params },
                 query: 'query StreamAccessTokenQuery($channelName: String!, $params: PlaybackAccessTokenParams!) {' +
                     ' streamPlaybackAccessToken(channelName: $channelName, params: $params) { value signature } }'
-            }, timeoutMs, true);
+            }, timeoutMs, platform);
         }
         const playStation = playerType === 'site-ps4';
         const body = {
@@ -1660,8 +1672,8 @@
         return gqlRequest(body, timeoutMs);
     }
     // Send a GQL request to Twitch via the main thread (workers can't make credentialed requests)
-    function gqlRequest(body, timeoutMs = 5000, anonymousAndroid = false) {
-        if (!anonymousAndroid && !GQLDeviceID) {
+    function gqlRequest(body, timeoutMs = 5000, anonymousPlatform = null) {
+        if (!anonymousPlatform && !GQLDeviceID) {
             GQLDeviceIDInvented = true;
             GQLDeviceID = '';
             const dcharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -1671,9 +1683,9 @@
             }
         }
         const headers = {
-            'Client-ID': anonymousAndroid ? 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp' : ClientID,
+            'Client-ID': anonymousPlatform === 'android' ? 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp' : ClientID,
             'Content-Type': 'text/plain;charset=UTF-8',
-            ...(!anonymousAndroid && {
+            ...(!anonymousPlatform && {
                 'X-Device-Id': GQLDeviceID,
                 ...(AuthorizationHeader && {'Authorization': AuthorizationHeader}),
                 ...(!GQLDeviceIDInvented && ClientIntegrityHeader && {'Client-Integrity': ClientIntegrityHeader}),
@@ -1691,7 +1703,7 @@
                     method: 'POST',
                     body: JSON.stringify(body),
                     headers,
-                    ...(anonymousAndroid && { credentials: 'omit' })
+                    ...(anonymousPlatform && { credentials: 'omit' })
                 }
             };
             const timeoutId = setTimeout(() => {

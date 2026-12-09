@@ -67,7 +67,7 @@ test('token requests follow Android platform selection and use a full GraphQL do
     assert.equal(bodies.at(-1).variables.playerType, 'site');
     assert(bodies.every(b => b.query.includes('playerBackend: "mediaplayer"')));
 });
-test('the picture-by-picture token request does not carry the Twitch website session', async () => {
+test('public backup token requests omit the Twitch website session', async () => {
     const s = setup();
     s.ctx.AuthorizationHeader = 'OAuth synthetic-test';
     s.ctx.GQLDeviceID = 'synthetic-device';
@@ -90,6 +90,36 @@ test('the picture-by-picture token request does not carry the Twitch website ses
     assert.deepEqual(Object.keys(sent.options.headers).sort(), ['Client-ID', 'Content-Type']);
     assert.deepEqual(JSON.parse(sent.options.body).variables,
         { channelName: 'test', params: { platform: 'android', playerType: 'picture-by-picture' } });
+    await s.ctx.getAccessToken('test', 'site-anonymous');
+    assert.equal(sent.options.credentials, 'omit');
+    assert.deepEqual(Object.keys(sent.options.headers).sort(), ['Client-ID', 'Content-Type']);
+    assert.equal(sent.options.headers['Client-ID'], s.ctx.ClientID);
+    assert.deepEqual(JSON.parse(sent.options.body).variables,
+        { channelName: 'test', params: { platform: 'web', playerType: 'site', playerBackend: 'mediaplayer' } });
+});
+
+test('a clean public embed feed keeps Source while the public web feed carries ads', async () => {
+    const s = setup({ 'embed-anonymous': { clean: true }, mobile_feed: { clean: true, variants: [{ res: '640x360', fps: 30 }] } });
+    s.info.UsherParams = '?allow_source=false&play_session_id=synthetic-signed-session&parent_domains=www.twitch.tv';
+    s.ctx.StrictAdBlocking = true;
+    const anonymousRequests = [];
+    const fetch = (url, options) => {
+        if (String(url).includes('embed-anonymous')) anonymousRequests.push({ url: new URL(url), options });
+        return s.realFetch(url);
+    };
+    const output = await s.ctx.processM3U8(BASE, AD, fetch);
+    assert.match(output, /embed-anonymous100\.ts/);
+    assert.doesNotMatch(output, /ad\.ts/);
+    assert.equal(s.messages.at(-1).resolution, '1920x1080');
+    assert.equal(s.messages.at(-1).frameRate, 60);
+    assert.equal(anonymousRequests.length, 2);
+    assert.equal(anonymousRequests[0].url.pathname, '/api/v2/channel/hls/test.m3u8');
+    const masterParams = anonymousRequests[0].url.searchParams;
+    assert.equal(masterParams.get('player_type'), 'embed');
+    assert.equal(masterParams.get('allow_source'), 'true');
+    assert(!masterParams.has('play_session_id') && !masterParams.has('parent_domains'));
+    assert(anonymousRequests.every(request => request.options.credentials === 'omit'));
+    assert.equal(s.info.DirectProbeStatus['site-anonymous'].state, 'backup-has-ads');
 });
 
 test('page header capture handles Request objects without changing the native request', async () => {

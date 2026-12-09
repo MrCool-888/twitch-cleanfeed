@@ -32,6 +32,8 @@ Version 1.2.4 also retries a player that stops receiving playlists during a mids
 
 Version 1.2.5 blocks Twitch's separate video ads and stream-display ads even while the main playlist is clean or waiting. When Twitch reuses a hidden video element for live content, CleanFeed restores its original display and mute settings.
 
+Version 1.2.6 checks Twitch's public web and embed feeds during ad holds. Either feed can supply Source quality when its live playlist advances and matches the current codec. The public probes use their own playback tokens and omit website session headers and cookies.
+
 Need help or want the technical details? Expand the guide below.
 
 <details>
@@ -122,7 +124,9 @@ If `twitchCleanFeedStatus is not a function`, first verify the latest version is
 
 ### Validation
 
-81 automated tests passed with Node.js 24. Coverage includes standalone video ads, current creative labels, ad prefetch rejection, anonymous backup requests, advancing ad breaks, strict waiting and cancellation, fresh playback sessions, startup and midstream recovery, Source-quality selection and page-refresh audio restoration.
+82 automated tests passed with Node.js 24. Coverage includes standalone video ads, current creative labels, ad prefetch rejection, public web and embed playback, advancing ad breaks, strict waiting and cancellation, fresh playback sessions, startup and midstream recovery, Source-quality selection and page-refresh audio restoration.
+
+During a real Jynxzi ad break in a signed-in Helium preview, v1.2.6 decoded the public embed fallback at 1080p60 for at least 35 seconds. The other available feeds carried ads. After the main feed returned, playback continued at 1080p60.
 
 In a signed-in preview on Jynxzi, v1.2.5 hid a separate test video and stream-display ad wrapper during a real playlist hold. The test video returned to its original display and mute settings when it changed to a live source. The main video element kept its settings.
 
