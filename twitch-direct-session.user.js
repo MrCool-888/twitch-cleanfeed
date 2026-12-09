@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch CleanFeed
 // @namespace    twitch-direct-session-browser-port
-// @version      1.2.6
+// @version      1.2.7
 // @downloadURL  https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @updateURL    https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @homepageURL  https://github.com/MrCool-888/twitch-cleanfeed
@@ -65,7 +65,7 @@
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
-    const directAdStatus = { version: '1.2.6', playlist: 'waiting', clientAdGate: 'checking',
+    const directAdStatus = { version: '1.2.7', playlist: 'waiting', clientAdGate: 'checking',
         channel: null, context: null, resolution: null, frameRate: null, reason: null, updatedAt: null };
     let directAdBannerTimer = null;
     let adHoldRetryTimer = 0, adHoldRetryChannel = null;
@@ -765,7 +765,8 @@
         if (failedAt && Date.now() - failedAt < 3000) { directProbeStatus(info, type, "cooldown"); return null; }
         try {
             let master = info.BackupEncodingsM3U8Cache[type];
-            if (!master || Date.now() - (info.BackupMasterFetchedAt[type] || 0) > 120000) {
+            // Reuse a public playback session while its media URL still works.
+            if (!master || (!anonymousWeb && Date.now() - (info.BackupMasterFetchedAt[type] || 0) > 120000)) {
                 // Several native renditions can poll together. Share the token/master
                 // request, but fetch each rendition's media playlist separately.
                 let pending = info.BackupMasterRequests[type];
@@ -817,6 +818,7 @@
             const playlist = DirectHls.recoverLiveTail(DirectHls.parse(text, variant.Url, true), text);
             if (!playlist.supported || playlist.ads || playlist.ended || !playlist.segments.length ||
                 playlist.segments.some(segment => segment.liveSequence === null)) {
+                if (anonymousWeb && playlist.ended) delete info.BackupEncodingsM3U8Cache[type];
                 directProbeStatus(info, type, !playlist.supported ? "unsupported-media" : playlist.ads ? "backup-has-ads" :
                     playlist.ended ? "ended" : "missing-live-sequence");
                 // Keep the master: ad markers in a media playlist do not expire its token.
@@ -827,9 +829,14 @@
                 }
                 return null;
             }
-            const edge = info.DirectLanes[target.Url]?.window.lastLive;
+            const liveWindow = info.DirectLanes[target.Url]?.window;
+            const edge = liveWindow?.lastLive;
             if (edge != null && playlist.segments.every(segment => segment.liveSequence <= edge)) {
                 directProbeStatus(info, type, 'stale-media');
+                return null;
+            }
+            if (liveWindow && !liveWindow.fitsTargetDuration(playlist)) {
+                directProbeStatus(info, type, 'incompatible-segment-duration');
                 return null;
             }
             info.FailedBackupPlayerTypes.delete(type);
@@ -850,31 +857,27 @@
         const types = BackupPlayerTypes.filter(t => t !== exclude && t !== 'autoplay');
         const channelStartAd = info.IsShowingAd && Date.now() - info.StartedAt < 90000;
         if (channelStartAd && exclude !== 'site-ps4') types.unshift('site-ps4');
-        if (info.IsShowingAd) types.push(...['site-anonymous', 'embed-anonymous'].filter(type => type !== exclude));
+        if (info.IsShowingAd && exclude !== 'site-anonymous') types.push('site-anonymous');
+        if (exclude !== 'embed-anonymous') types.push('embed-anonymous');
         // Only a Source-capable type may be pinned ahead of the quality search.
         const pinned = info.PinnedBackupPlayerType;
         if (PinBackupPlayerType && ['mobile_feed', 'popout'].includes(pinned) && types.includes(pinned)) {
             types.splice(types.indexOf(pinned), 1);
             types.unshift(pinned);
         }
+        if (Date.now() >= deadline) return null;
+        const probes = types.map(type => probeBackupType(info, type, target, realFetch, deadline, generation));
+        const all = Promise.all(probes);
+        // A slow competing endpoint must not delay an already-clean full-quality
+        // result. Every remaining probe still has a timeout/rejection handler.
+        const firstFull = Promise.any(probes.map(async pending => {
+            const candidate = await pending;
+            if (!isFullQualityBackup(candidate, target)) throw new Error('Not full quality');
+            return candidate;
+        })).then(candidate => [candidate]).catch(() => all);
         let best = null;
-        const batchSize = info.IsShowingAd ? types.length : 2;
-        for (let i = 0; i < types.length && Date.now() < deadline; i += batchSize) {
-            const probes = types.slice(i, i + batchSize).map(type =>
-                probeBackupType(info, type, target, realFetch, deadline, generation));
-            const all = Promise.all(probes);
-            // A slow competing endpoint must not delay an already-clean full-quality
-            // result. Every remaining probe still has a timeout/rejection handler.
-            const firstFull = Promise.any(probes.map(async pending => {
-                const candidate = await pending;
-                if (!isFullQualityBackup(candidate, target)) throw new Error('Not full quality');
-                return candidate;
-            })).then(candidate => [candidate]).catch(() => all);
-            const candidates = await Promise.race([all, firstFull]);
-            for (const candidate of candidates) {
-                if (candidate && (!best || backupQualityScore(candidate, target) > backupQualityScore(best, target))) best = candidate;
-            }
-            if (isFullQualityBackup(best, target)) break;
+        for (const candidate of await Promise.race([all, firstFull])) {
+            if (candidate && (!best || backupQualityScore(candidate, target) > backupQualityScore(best, target))) best = candidate;
         }
         return best;
     }
@@ -1122,6 +1125,7 @@
             constructor() {
                 this.live = new Map(); this.window = []; this.hints = new Map(); this.emittedHints = new Map();
                 this.lastLive = null; this.nextDate = -1; this.discontinuities = 0; this.seconds = 0; this.version = 3;
+                this.targetDuration = 0;
             }
             absorb(playlist, source) {
                 // An ad can be in the prefetch hints before its first labeled segment appears.
@@ -1132,6 +1136,7 @@
                     if (number === null || (this.lastLive !== null && number <= this.lastLive)) continue;
                     if (!this.live.has(number) || source === 'main') this.live.set(number, { segment, source });
                 }
+                if (!this.targetDuration && this.live.size) this.targetDuration = playlist.targetDuration;
                 while (this.live.size > 256) this.live.delete(Math.min(...this.live.keys()));
                 for (const hint of playlist.hints) {
                     if (hint.liveSequence === null || (this.lastLive !== null && hint.liveSequence <= this.lastLive)) continue;
@@ -1141,9 +1146,14 @@
             }
             acceptCleanBackup(playlist, source) {
                 if (!playlist.supported || playlist.ads || playlist.ended || !playlist.segments.length ||
-                    playlist.segments.some(s => s.liveSequence === null)) return false;
+                    playlist.segments.some(s => s.liveSequence === null) || !this.fitsTargetDuration(playlist)) return false;
                 this.absorb(playlist, source);
                 return this.advance();
+            }
+            fitsTargetDuration(playlist) {
+                return !this.targetDuration || playlist.segments.every(segment =>
+                    (this.lastLive !== null && segment.liveSequence <= this.lastLive) ||
+                    Math.round(segment.duration) <= this.targetDuration);
             }
             advance() {
                 let added = false;
@@ -1182,14 +1192,16 @@
             }
             finish(primary, cleanBackupAccepted) {
                 if (!cleanBackupAccepted && (primary.ads || primary.segments.some(s => s.liveSequence === null))) return null;
-                return this.render(primary.targetDuration, primary.ended && !primary.ads);
+                return this.render(this.targetDuration || 2, primary.ended && !primary.ads);
             }
             render(declaredTarget = 2, ended = false) {
                 const first = this.window[0];
                 if (!first) return null;
-                const target = Math.max(declaredTarget, ...this.window.map(item => Math.ceil(item.segment.duration)));
+                // The target follows published live media, including across a handoff.
+                this.targetDuration = Math.max(this.targetDuration || declaredTarget,
+                    ...this.window.map(item => Math.round(item.segment.duration)));
                 const version = this.window.some(item => item.segment.map) ? Math.max(6, this.version) : this.version;
-                const lines = ['#EXTM3U', '#EXT-X-VERSION:' + version, '#EXT-X-TARGETDURATION:' + target,
+                const lines = ['#EXTM3U', '#EXT-X-VERSION:' + version, '#EXT-X-TARGETDURATION:' + this.targetDuration,
                     '#EXT-X-MEDIA-SEQUENCE:' + first.sequence, '#EXT-X-DISCONTINUITY-SEQUENCE:' + this.discontinuities];
                 let lastMap = null;
                 for (const item of this.window) {
@@ -1584,7 +1596,7 @@
             // and advance the broadcast edge; an old non-advancing snapshot
             // must not suppress a foreground refresh for another eight seconds.
             const warmAge = warm ? Date.now() - warm.observed : Infinity;
-            const warmBackup = warm && warmAge >= 0 && warmAge <= 750 && warm.backup.playlist.segments.some(segment =>
+            const warmBackup = warm && warmAge >= 0 && warmAge <= 750 && lane.window.fitsTargetDuration(warm.backup.playlist) && warm.backup.playlist.segments.some(segment =>
                 segment.liveSequence !== null && (lane.window.lastLive === null || segment.liveSequence > lane.window.lastLive)) ? warm.backup : null;
             const preferFullQuality = (primary.ads && !wasAd) || !!info.BackupPlaybackByQuality[key]?.upgradeType;
             let backup = warmBackup;
@@ -1898,7 +1910,8 @@
             const playDisabled = playButton?.disabled || playButton?.getAttribute?.('aria-disabled') === 'true';
             if (video.readyState >= 2 && (!video.paused || !playDisabled)) return;
             adHoldRetriedChannels.add(channel);
-            doTwitchPlayerTask(false, true, 'ad-hold-recovery');
+            const resumeSession = !data.startup || playerBufferState.wasPlayingAtAdStart;
+            doTwitchPlayerTask(false, true, resumeSession ? 'ad-hold-resume' : 'ad-hold-recovery');
         }, AdHoldRetryDelayMs);
     }
     // Traverse React's fiber tree to find Twitch's player and player state instances
@@ -2052,7 +2065,8 @@
             return;
         }
         const restoresQuality = reloadKind === 'quality-restore' || reloadKind === 'post-ad-flush';
-        const adHoldRecovery = reloadKind === 'ad-hold-recovery';
+        const restartAdHold = reloadKind === 'ad-hold-recovery';
+        const adHoldRecovery = restartAdHold || reloadKind === 'ad-hold-resume';
         // All emergency reload paths share a cooldown, including worker requests.
         if (isReload && !restoresQuality && playerBufferState.lastReloadAt &&
             Date.now() - playerBufferState.lastReloadAt < Math.max(15000, ReloadCooldownSeconds * 1000)) {
@@ -2129,14 +2143,14 @@
             // Hard reload for 'early' (mid-break escape — fresh session gets new ad-decision bucket).
             // Soft reload for 'post-ad' (smooth transition, no black screen teardown).
             // Apple touch devices: force soft — a new media instance needs a user tap to resume (black-screen + play icon).
-            const hardReload = (adHoldRecovery || ['early', 'post-ad-flush', 'codec-fallback'].includes(reloadKind)) && !iosSoftReload;
+            const hardReload = (restartAdHold || ['early', 'post-ad-flush', 'codec-fallback'].includes(reloadKind)) && !iosSoftReload;
             // Decoupled from hardReload on purpose. The iOS downgrade below exists to keep the
             // media element user-gesture-blessed, which only requires skipping the new media
             // instance — not the token refresh. An 'early' reload after an autoplay commit
             // depends on refreshAccessToken to leave the autoplay-scoped 360p variant ladder;
             // without it an iOS user stays pinned at 360p, since 'early' is always downgraded
             // here and 'post-ad' is soft by definition, so nothing refreshes the token again.
-            const refreshToken = adHoldRecovery || reloadKind === 'early' || restoresQuality;
+            const refreshToken = restartAdHold || reloadKind === 'early' || restoresQuality;
             if (reloadKind === 'early' && iosSoftReload) {
                 console.log('[DIRECT] iOS/iPadOS: downgrading hard reload to soft — keeps media element user-gesture-blessed (avoids black-screen + play-icon stall); access-token refresh is retained, so Source quality can still be restored. Opt-out: twitchAdSolutions_iosSoftReload=false');
             }

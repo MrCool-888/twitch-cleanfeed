@@ -174,7 +174,7 @@ test('the best usable resolution wins across backup contexts when Source is unav
 test('autoplay is last resort and can be disabled', async () => {
     const s = setup({ autoplay: { clean: true, variants: [{ res: '640x360', fps: 30 }] } });
     assert.equal((await s.ctx.findBackupStream(s.info, target, s.realFetch)).type, 'autoplay');
-    assert.deepEqual(s.tokens, ['mobile_feed', 'popout', 'autoplay']);
+    assert.deepEqual(s.tokens, ['mobile_feed', 'popout', 'embed-anonymous', 'autoplay']);
     const disabled = setup({ autoplay: { clean: true } });
     disabled.ctx.PreferLowQualityBackup = false;
     assert.equal(await disabled.ctx.findBackupStream(disabled.info, target, disabled.realFetch), null);
@@ -551,7 +551,7 @@ test('a midstream ad hold recovers a disabled player after playlist polling stop
     playButton.disabled = true;
     s.ctx.updateAdHoldRecovery(waiting);
     fire();
-    assert.deepEqual(calls, [[false, true, 'ad-hold-recovery']]);
+    assert.deepEqual(calls, [[false, true, 'ad-hold-resume']]);
     s.ctx.updateAdHoldRecovery(waiting);
     assert.equal(timeout, null);
 
@@ -559,6 +559,18 @@ test('a midstream ad hold recovers a disabled player after playlist polling stop
     s.ctx.updateAdHoldRecovery({ ...waiting, status: 'native', hasAds: false });
     s.ctx.updateAdHoldRecovery(waiting);
     assert.equal(typeof timeout, 'function');
+});
+test('midstream recovery keeps the same media player and access token', () => {
+    const s = setup(), sources = [];
+    Object.assign(s.ctx, {
+        getPlayerAndState: () => ({ player: { isPaused: () => true, play: () => Promise.resolve() },
+            state: { setSrc: options => sources.push({ ...options }) } }),
+        playerBufferState: {}, document: {}, localStorage: { getItem: () => null }, localStorageHookFailed: false,
+        iosSoftReload: false, postTwitchWorkerMessage: () => {}, setTimeout: () => 0
+    });
+    vm.runInContext(fn('doTwitchPlayerTask'), s.ctx);
+    s.ctx.doTwitchPlayerTask(false, true, 'ad-hold-resume');
+    assert.deepEqual(sources, [{ isNewMediaPlayerInstance: false, refreshAccessToken: false }]);
 });
 test('relative media and map URLs resolve to the observed Twitch CDN', () => {
     const s = setup(), p = s.hls.parse(live(10, 'main', 1, null, 'init.mp4'), BASE);
@@ -581,6 +593,35 @@ test('a missed range advances to a fresh run rather than freezing or regressing 
     assert(w.render().includes('#EXT-X-MEDIA-SEQUENCE:13\n'));
     assert(!w.render().includes('main10.ts'));
     w.absorb(s.hls.parse(live(12, 'late', 1), BASE), 'main'); assert.equal(w.advance(), false);
+});
+test('ad replacement preserves the target duration of the active live playlist', async () => {
+    const s = setup({ popout: { clean: true, seq: 101 } });
+    const native = live(100, 'main', 1).replace('#EXTINF:2,', '#EXTINF:2.1,');
+    assert.match(await s.ctx.processM3U8(BASE, native, s.realFetch), /^#EXT-X-TARGETDURATION:2$/m);
+    const replacement = await s.ctx.processM3U8(BASE, AD, s.realFetch);
+    assert.match(replacement, /^#EXT-X-TARGETDURATION:2$/m);
+    assert.match(replacement, /popout101\.ts/);
+    assert.doesNotMatch(replacement, /ad\.ts/);
+    const lane = s.info.DirectLanes[BASE].window;
+    const tooLong = s.hls.parse(live(120, 'long', 1).replace('#EXTINF:2,', '#EXTINF:3,'), BASE);
+    assert.equal(lane.acceptCleanBackup(tooLong, 'long'), false);
+    assert.match(lane.render(), /^#EXT-X-TARGETDURATION:2$/m);
+});
+test('a public embed master is warmed and reused beyond the signed-in refresh interval', async () => {
+    const s = setup({ mobile_feed: { clean: true }, 'embed-anonymous': { clean: true } });
+    let now = Date.now();
+    s.ctx.Date = { now: () => now, parse: Date.parse };
+    const warmed = s.ctx.findBackupStream(s.info, target, s.realFetch);
+    const pending = s.info.BackupMasterRequests['embed-anonymous'];
+    assert(pending);
+    await warmed;
+    await pending;
+
+    now += 121000;
+    s.info.LastSeenAt = now;
+    const backup = await s.ctx.probeBackupType(s.info, 'embed-anonymous', target, s.realFetch, now + 2200, s.info.AdBreakGeneration);
+    assert.equal(backup.type, 'embed-anonymous');
+    assert.equal(s.tokens.filter(type => type === 'embed-anonymous').length, 1);
 });
 test('ad-only preroll is replaced with actual clean broadcast segments', async () => {
     const s = setup({ mobile_feed: { clean: true, seq: 7977 } });

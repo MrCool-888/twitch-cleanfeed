@@ -4,7 +4,7 @@ A browser userscript that tries to block Twitch ads while keeping stream quality
 
 **[Install the script][install-script]** · **[Download from Releases](https://github.com/MrCool-888/twitch-cleanfeed/releases/latest)**
 
-[install-script]: https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/v1.2.6/twitch-cleanfeed.user.js
+[install-script]: https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/v1.2.7/twitch-cleanfeed.user.js
 
 ## Get started
 
@@ -35,6 +35,8 @@ Version 1.2.4 also retries a player that stops receiving playlists during a mids
 Version 1.2.5 blocks Twitch's separate video ads and stream-display ads even while the main playlist is clean or waiting. When Twitch reuses a hidden video element for live content, CleanFeed restores its original display and mute settings.
 
 Version 1.2.6 checks Twitch's public web and embed feeds during ad holds. Either feed can supply Source quality when its live playlist advances and matches the current codec. The public probes use their own playback tokens and omit website session headers and cookies.
+
+Version 1.2.7 prepares the public embed session while the main stream is playing. CleanFeed keeps the published segment timing when it switches to a compatible backup. If a midstream hold leaves the player stuck, recovery reuses the player and its playback token.
 
 Need help or want the technical details? Expand the guide below.
 
@@ -85,7 +87,7 @@ localStorage.removeItem('twitchDirect_allowNativeAds');
 
 - Direct backup sessions use `mobile_feed` on the Android platform and `popout` on the web platform. `autoplay` and Android `picture-by-picture` provide lower-resolution options during ad breaks. Compatible full-quality sources take priority, and every backup must advance playback. The picture-by-picture request uses anonymous playback.
 - Resolution, frame rate, and codec matching guide selection. The native quality ladder remains intact; compatible lower quality may be used if full quality is unavailable. The script cannot force a rendition that Twitch does not supply.
-- Warm backup polling runs roughly every two seconds after each probe finishes, while the session is active. Cached media is reused only if it is at most 750 ms old and adds a newer broadcast segment; otherwise the current media is refreshed. Backup requests bypass HTTP caches. Searches have a 2.2-second budget and bounded requests.
+- Warm backup polling starts during live playback and runs roughly every two seconds after each probe finishes. Cached media is reused only if it is at most 750 ms old and adds a newer broadcast segment. Backup requests bypass HTTP caches. Searches have a 2.2-second budget and bounded requests.
 - One forward-moving broadcast sequence/timestamp timeline governs source switching. Published URLs stay stable and source/map changes receive HLS discontinuities. Ad transitions do not force player reloads or insert empty video segments.
 - GraphQL header capture now handles `Request` objects and seeds newly created workers with previously captured headers. Native request objects still pass through unchanged.
 - Twitch's browser client-ad refusal hook is checked again after success so it can recover if Twitch resets its manager. A declined hook is not proof that every client ad was prevented.
@@ -126,7 +128,9 @@ If `twitchCleanFeedStatus is not a function`, first verify the latest version is
 
 ### Validation
 
-82 automated tests passed with Node.js 24. Coverage includes standalone video ads, current creative labels, ad prefetch rejection, public web and embed playback, advancing ad breaks, strict waiting and cancellation, fresh playback sessions, startup and midstream recovery, Source-quality selection and page-refresh audio restoration.
+85 automated tests passed with Node.js 24. Coverage includes standalone video ads, current creative labels, ad prefetch rejection, public web and embed playback, warm handoffs, stable segment timing, strict waiting and cancellation, startup and midstream recovery, Source-quality selection and page-refresh audio restoration.
+
+A controlled ad handoff using Jynxzi's live video in Helium stayed at 1080p60 with the same player and playback session. The HLS target duration stayed at 6 seconds despite a test ad playlist declaring 10 seconds. The player reported 1.19 seconds of live latency before the switch and a peak of 1.34 seconds during the handoff.
 
 During a real Jynxzi ad break in a signed-in Helium preview, v1.2.6 decoded the public embed fallback at 1080p60 for at least 35 seconds. The other available feeds carried ads. After the main feed returned, playback continued at 1080p60.
 
