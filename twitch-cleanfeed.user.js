@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch CleanFeed
 // @namespace    twitch-direct-session-browser-port
-// @version      1.2.7
+// @version      1.2.8
 // @downloadURL  https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @updateURL    https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @homepageURL  https://github.com/MrCool-888/twitch-cleanfeed
@@ -65,11 +65,12 @@
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
-    const directAdStatus = { version: '1.2.7', playlist: 'waiting', clientAdGate: 'checking',
+    const directAdStatus = { version: '1.2.8', playlist: 'waiting', clientAdGate: 'checking',
         channel: null, context: null, resolution: null, frameRate: null, reason: null, updatedAt: null };
     let directAdBannerTimer = null;
     let adHoldRetryTimer = 0, adHoldRetryChannel = null;
     const adHoldRetriedChannels = new Set();
+    const directPlayback = { video: null, position: 0, advancedAt: -Infinity };
     window.twitchCleanFeedStatus = () => ({ ...directAdStatus, probes: { ...directAdStatus.probes } });
     window.twitchDirectStatus = window.twitchCleanFeedStatus; // Compatibility with existing console instructions.
     // Configuration and state shared between window and worker scopes
@@ -80,6 +81,7 @@
         scope.BackupPlayerTypes = ['mobile_feed', 'popout'];
         scope.BackupSearchBudgetMs = 2200;
         scope.BackupRequestTimeoutMs = 1200;
+        scope.BackupWarmPollMs = 2000;
         scope.BackupQualityRetryMs = 15000;
         scope.FallbackPlayerType = 'site';
         scope.ForceAccessTokenPlayerType = '';
@@ -450,7 +452,8 @@
                         if (e.data.hasAds && !playerBufferState.inAdBreak) {
                             try { playerBufferState.preAdQualityLS = localStorage.getItem('video-quality'); } catch {}
                             const video = getPlayerVideoElement();
-                            playerBufferState.wasPlayingAtAdStart = !!(video && !video.paused && !video.ended && video.readyState >= 2);
+                            playerBufferState.wasPlayingAtAdStart = !!(video && !video.paused && !video.ended &&
+                                (video.readyState >= 2 || video.currentTime > 0));
                         }
                         const backupChanged = e.data.activeBackupPlayerType &&
                             e.data.activeBackupPlayerType !== playerBufferState.activeBackupPlayerType;
@@ -499,7 +502,7 @@
                 this.addEventListener('error', (e) => {
                     if (crashed) return;
                     crashed = true;
-                    console.log('[DIRECT] IVS WASM worker crashed: ' + ((e && e.message) || 'unknown error') + ' — triggering hard reload to recover');
+                    console.log('[DIRECT] IVS WASM worker error: ' + ((e && e.message) || 'unknown error'));
                     try { doTwitchPlayerTask(false, true, 'early'); } catch (err) {
                         console.log('[DIRECT] Worker crash recovery failed: ' + err.message);
                     }
@@ -841,7 +844,7 @@
             }
             info.FailedBackupPlayerTypes.delete(type);
             directProbeStatus(info, type, "clean");
-            return { type, variant, text, playlist };
+            return { type, variant, text, playlist, observed: Date.now() };
         } catch (error) {
             if (info.AdBreakGeneration === generation) {
                 info.FailedBackupPlayerTypes.set(type, Date.now());
@@ -1359,9 +1362,9 @@
     }
     function startDirectLatencyControl() {
         const controller = createDirectLatencyController({
-            getVideo: () => document.querySelector('.video-player video:not([data-tas-ad-hidden])'),
+            getVideo: getPlayerVideoElement,
             getStatus: () => directAdStatus,
-            getChannel: () => document.location.pathname.split('/')[1]?.toLowerCase() || null,
+            getChannel: getDirectChannel,
             enabled: () => { try { return localStorage.getItem('twitchDirect_catchUp') !== 'false' &&
                 localStorage.getItem('lowLatencyModeEnabled') !== 'false'; } catch { return true; } }
         });
@@ -1379,7 +1382,13 @@
     function applyDirectBannerVisibility(root) {
         const hidden = directBannerIsHidden();
         const notice = root.querySelector('.tas-adblock-overlay');
-        if (notice) notice.style.display = !hidden && notice.dataset.active === 'true' ? 'block' : 'none';
+        if (notice) {
+            const waiting = notice.dataset.waiting === 'true';
+            const visible = !hidden && notice.dataset.active === 'true' &&
+                (!waiting || !isDirectVideoPlaying(getPlayerVideoElement()));
+            const display = visible ? 'block' : 'none';
+            if (notice.style.display !== display) notice.style.display = display;
+        }
         const button = root.querySelector('.tas-ad-status-toggle');
         if (button) {
             button.setAttribute('aria-pressed', String(!hidden));
@@ -1440,6 +1449,17 @@
         };
         document.addEventListener('loadstart', onVideo, true);
         document.addEventListener('play', onVideo, true);
+        const refreshNotice = event => {
+            const video = event.target;
+            if (video?.tagName !== 'VIDEO' || video !== getPlayerVideoElement()) return;
+            const root = cachedPlayerRootDiv;
+            const notice = root?.isConnected && root.querySelector('.tas-adblock-overlay');
+            if (notice?.dataset.active === 'true' && notice.dataset.waiting === 'true') applyDirectBannerVisibility(root);
+            else isDirectVideoPlaying(video);
+        };
+        for (const event of ['playing', 'waiting', 'pause', 'timeupdate']) {
+            document.addEventListener(event, refreshNotice, true);
+        }
         const attach = () => {
             try {
                 hideTwitchAdOverlays();
@@ -1477,14 +1497,14 @@
                 const backup = await findBackupStream(info, watched, realFetch);
                 if (backup && directSessionIsActive(info)) {
                     const key = backupQualityKey(watched);
-                    info.DirectSnapshots[key] = { backup, observed: Date.now() };
+                    info.DirectSnapshots[key] = { backup, observed: backup.observed };
                     const keys = Object.keys(info.DirectSnapshots);
                     while (keys.length > 3) delete info.DirectSnapshots[keys.shift()];
                 }
             } catch (error) { console.log('[DIRECT] Warm backup: ' + error.message); }
             finally {
                 info.DirectWarmRunning = false;
-                if (directSessionIsActive(info)) info.DirectWarmTimer = setTimeout(poll, 2000);
+                if (directSessionIsActive(info)) info.DirectWarmTimer = setTimeout(poll, BackupWarmPollMs);
             }
         };
         info.DirectWarmTimer = setTimeout(poll, 0);
@@ -1516,6 +1536,7 @@
             if (info && (StreamInfos[info.ChannelName] !== info || StreamInfosByUrl[url] !== info)) {
                 const error = new Error('Playback session replaced'); error.name = 'AbortError'; throw error;
             }
+            const pollStarted = Date.now();
             const output = await processDirectPlaylist(url, nativeText, realFetch);
             if (!StrictAdBlocking) return output;
             const playlist = DirectHls.parse(output, url, !!info);
@@ -1544,7 +1565,9 @@
                 throw new Error('No clean live content available; detected ad playlist withheld');
             }
             if (info) reportDirectAdStatus(info, target, 'waiting', null, null, 'Detected ad playlist withheld; retrying clean sources', adProgress);
-            await directWaitDelay(Math.min(StrictAdPollMs, timeLeft()), signal);
+            // Count backup search time toward the native refresh interval.
+            const pollDelay = Math.max(0, StrictAdPollMs - (Date.now() - pollStarted));
+            if (pollDelay) await directWaitDelay(Math.min(pollDelay, timeLeft()), signal);
             if (info) info.LastSeenAt = Date.now();
             try {
                 nativeText = await fetchBackupText(realFetch, request, Math.min(BackupRequestTimeoutMs, Math.max(1, timeLeft())), { ...options, signal });
@@ -1589,18 +1612,18 @@
         lane.window.advance();
         let backupUsed = false;
         if (needsReplacement) {
-            reportDirectAdStatus(info, target, 'searching');
             const key = backupQualityKey(target);
             const warm = info.DirectSnapshots[key];
-            // Warm sessions save token/master setup. Their media must be recent
-            // and advance the broadcast edge; an old non-advancing snapshot
-            // must not suppress a foreground refresh for another eight seconds.
+            // A snapshot can cover one warm poll interval if it advances the broadcast edge.
             const warmAge = warm ? Date.now() - warm.observed : Infinity;
-            const warmBackup = warm && warmAge >= 0 && warmAge <= 750 && lane.window.fitsTargetDuration(warm.backup.playlist) && warm.backup.playlist.segments.some(segment =>
-                segment.liveSequence !== null && (lane.window.lastLive === null || segment.liveSequence > lane.window.lastLive)) ? warm.backup : null;
+            const canUseWarmBackup = warm && warmAge >= 0 && warmAge <= BackupWarmPollMs &&
+                lane.window.fitsTargetDuration(warm.backup.playlist) && warm.backup.playlist.segments.some(segment =>
+                    segment.liveSequence !== null && (lane.window.lastLive === null || segment.liveSequence > lane.window.lastLive));
+            const warmBackup = canUseWarmBackup ? warm.backup : null;
             const preferFullQuality = (primary.ads && !wasAd) || !!info.BackupPlaybackByQuality[key]?.upgradeType;
             let backup = warmBackup;
             if (!backup || (preferFullQuality && !isFullQualityBackup(backup, target))) {
+                if (!wasAd || !lane.lastType) reportDirectAdStatus(info, target, 'searching');
                 const checked = await findBackupStream(info, target, realFetch, preferFullQuality);
                 if (!directSessionIsActive(info)) return textStr;
                 // A newer poll may already have returned to native playback.
@@ -1613,7 +1636,7 @@
                 lane.lastType = backup.type;
                 lane.lastVariant = backup.variant;
                 if (backup !== warmBackup) {
-                    info.DirectSnapshots[key] = { backup, observed: Date.now() };
+                    info.DirectSnapshots[key] = { backup, observed: backup.observed };
                     console.log('[DIRECT] Backup ' + backup.type + ' — ' + backup.variant.Resolution + ' @ ' + backup.variant.FrameRate + 'fps');
                 }
             }
@@ -1785,16 +1808,37 @@
     };
     // Poll the player state to detect and fix buffering caused by ad stream switching
 
-    // document.querySelector('video') returns the first <video> in the DOM, which since
-    // July 2026 can be a separate Twitch ad element beside the player or in chat (#249).
-    // Skip anything the guard below has marked, so mute/playbackRate work always lands on
-    // the real player instead of being aimed at — or skipped because of — an ad element.
+    function getDirectChannel() {
+        const { hostname, pathname, search } = document.location;
+        const [, route, channel] = pathname.toLowerCase().split('/');
+        if (hostname === 'player.twitch.tv' || hostname === 'embed.twitch.tv') {
+            return new URLSearchParams(search).get('channel')?.toLowerCase() || channel || null;
+        }
+        return (['embed', 'popout', 'moderator'].includes(route) ? channel : route) || null;
+    }
+    // Prefer the video inside the player and skip separate ad elements the guard has marked.
     function getPlayerVideoElement() {
+        const playerVideo = document.querySelector('.video-player video:not([data-tas-ad-hidden])');
+        if (playerVideo) return playerVideo;
         const videos = document.getElementsByTagName('video');
         for (let i = 0; i < videos.length; i++) {
             if (!videos[i].dataset.tasAdHidden) { return videos[i]; }
         }
         return null;
+    }
+    function isDirectVideoPlaying(video) {
+        if (!video) return false;
+        const position = video.currentTime;
+        const now = Date.now();
+        if (video !== directPlayback.video || video.seeking || position < directPlayback.position) {
+            directPlayback.video = video;
+            directPlayback.advancedAt = -Infinity;
+        } else if (!video.paused && position > directPlayback.position) {
+            directPlayback.advancedAt = now;
+        }
+        directPlayback.position = position;
+        return !video.paused && !video.ended && !video.seeking && !video.error &&
+            (video.readyState >= 3 || now - directPlayback.advancedAt < 1500);
     }
     // Standalone ads can play independently of the main playlist and its ad markers.
     function hideTwitchAdOverlays() {
@@ -1868,6 +1912,7 @@
         };
         notice.textContent = labels[data.status] || '';
         notice.dataset.active = data.hasAds && labels[data.status] ? 'true' : 'false';
+        notice.dataset.waiting = data.strict && data.status !== 'replaced' ? 'true' : 'false';
         applyDirectBannerVisibility(root);
         // Selecting a clean playlist is observable; successful video rendering
         // or a separate client-side ad is not proved by that selection.
@@ -1882,35 +1927,37 @@
         }, 12000);
     }
     function updateAdHoldRecovery(data) {
-        const channel = data.channel;
-        const holding = channel && data.strict && data.hasAds && data.status !== 'replaced';
+        const channel = data.channel?.toLowerCase();
+        if (!channel || channel !== getDirectChannel()) return;
+        const holding = data.strict && data.hasAds && data.status !== 'replaced';
         if (!holding || channel !== adHoldRetryChannel) {
             clearTimeout(adHoldRetryTimer);
             adHoldRetryTimer = 0;
             adHoldRetryChannel = null;
         }
         if (!holding) {
-            if (data.status === 'native' && adHoldRetriedChannels.has(channel)) {
-                const video = getPlayerVideoElement();
-                if (video && !video.paused && video.readyState >= 2) adHoldRetriedChannels.delete(channel);
-            }
+            if ((data.status === 'native' || data.status === 'replaced') && adHoldRetriedChannels.has(channel) &&
+                isDirectVideoPlaying(getPlayerVideoElement())) adHoldRetriedChannels.delete(channel);
             return;
         }
         if ((!data.startup && !playerBufferState.wasPlayingAtAdStart) || data.status !== 'waiting' ||
             adHoldRetriedChannels.has(channel) || (adHoldRetryTimer && !data.adProgress)) return;
         clearTimeout(adHoldRetryTimer);
         adHoldRetryChannel = channel;
+        const startingVideo = getPlayerVideoElement();
+        const resumeSession = !data.startup || playerBufferState.wasPlayingAtAdStart;
         adHoldRetryTimer = setTimeout(() => {
             adHoldRetryTimer = 0;
-            const active = location.hostname === 'player.twitch.tv' ? new URLSearchParams(location.search).get('channel') : location.pathname.split('/')[1];
             const video = getPlayerVideoElement();
-            if (active?.toLowerCase() !== channel || !video || video.ended || playerBufferState.userPauseIntent) return;
-            // Twitch can leave a buffered frame behind and disable Play after it drops the active request.
-            const playButton = video.closest?.('.video-player')?.querySelector('[data-a-target="player-play-pause-button"]');
-            const playDisabled = playButton?.disabled || playButton?.getAttribute?.('aria-disabled') === 'true';
-            if (video.readyState >= 2 && (!video.paused || !playDisabled)) return;
+            if (getDirectChannel() !== channel || !video || (startingVideo && startingVideo !== video) ||
+                video.ended || video.seeking || playerBufferState.userPauseIntent || isDirectVideoPlaying(video)) return;
+            if (resumeSession) {
+                // A normal midstream buffer dip can leave readyState low. Only retry when Twitch has disabled Play.
+                if (!video.paused && !video.error) return;
+                const playButton = video.closest?.('.video-player')?.querySelector('[data-a-target="player-play-pause-button"]');
+                if (!playButton?.disabled && playButton?.getAttribute?.('aria-disabled') !== 'true') return;
+            } else if (video.readyState >= 2 || video.currentTime > 0) return;
             adHoldRetriedChannels.add(channel);
-            const resumeSession = !data.startup || playerBufferState.wasPlayingAtAdStart;
             doTwitchPlayerTask(false, true, resumeSession ? 'ad-hold-resume' : 'ad-hold-recovery');
         }, AdHoldRetryDelayMs);
     }
@@ -2029,6 +2076,10 @@
         if (!playerState) {
             console.log('Could not find player state');
             return;
+        }
+        if (isReload && reloadKind === 'early') {
+            const video = player.getHTMLVideoElement?.() || getPlayerVideoElement();
+            if (isDirectVideoPlaying(video) || (playerBufferState.inAdBreak && video && !video.paused && !video.error)) return;
         }
         const wasPaused = player.isPaused() || player.core?.paused;
         if (wasPaused) {

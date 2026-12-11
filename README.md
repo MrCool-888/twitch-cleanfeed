@@ -4,7 +4,7 @@ A browser userscript that tries to block Twitch ads while keeping stream quality
 
 **[Install the script][install-script]** · **[Download from Releases](https://github.com/MrCool-888/twitch-cleanfeed/releases/latest)**
 
-[install-script]: https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/v1.2.7/twitch-cleanfeed.user.js
+[install-script]: https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/v1.2.8/twitch-cleanfeed.user.js
 
 ## Get started
 
@@ -38,6 +38,8 @@ Version 1.2.6 checks Twitch's public web and embed feeds during ad holds. Either
 
 Version 1.2.7 prepares the public embed session while the main stream is playing. CleanFeed keeps the published segment timing when it switches to a compatible backup. If a midstream hold leaves the player stuck, recovery reuses the player and its playback token.
 
+Version 1.2.8 refreshes the native playlist sooner during ad holds and can use a recent backup that advances the live edge. The waiting message hides as soon as the video resumes. A midstream ad hold triggers a retry only when Twitch has stopped the player and disabled Play.
+
 Need help or want the technical details? Expand the guide below.
 
 <details>
@@ -67,7 +69,7 @@ Version 1.1.0 accepts the generic trigger. It continues to detect actual stitche
 
 When an ad is detected, the script first tries clean compatible direct streams. If those searches fail, it **withholds the detected ad playlist** and polls for clean content instead of returning the original ad playlist.
 
-The banner says **Ads withheld — waiting for clean live content** while waiting. Playback can buffer or pause if Twitch supplies no clean compatible stream. CleanFeed retries the player once if the playlist stops progressing for 45 seconds and the player is stuck. This also covers an ad break that interrupts active playback. Individual playlist requests time out after 90 seconds without progress. Navigation or request cancellation stops the pending request.
+The banner says **Ads withheld — waiting for clean live content** when the video is also waiting. Playback can buffer or pause if Twitch supplies no clean compatible stream. CleanFeed retries the player once after 45 seconds without playlist progress if startup is stalled or Twitch has stopped playback midstream and disabled Play. Individual playlist requests time out after 90 seconds without progress. Navigation or request cancellation stops the pending request.
 
 Strict mode governs media playlists the script intercepts and identifies as ads. It cannot guarantee that every separate client-side ad path is prevented or that a new unknown ad format will be recognized. The Android patch's native authentication/token service and native eligibility hooks cannot be installed directly in a browser. Its source also returns original media when no safe backup exists; this browser's default strict fallback intentionally differs.
 
@@ -87,7 +89,7 @@ localStorage.removeItem('twitchDirect_allowNativeAds');
 
 - Direct backup sessions use `mobile_feed` on the Android platform and `popout` on the web platform. `autoplay` and Android `picture-by-picture` provide lower-resolution options during ad breaks. Compatible full-quality sources take priority, and every backup must advance playback. The picture-by-picture request uses anonymous playback.
 - Resolution, frame rate, and codec matching guide selection. The native quality ladder remains intact; compatible lower quality may be used if full quality is unavailable. The script cannot force a rendition that Twitch does not supply.
-- Warm backup polling starts during live playback and runs roughly every two seconds after each probe finishes. Cached media is reused only if it is at most 750 ms old and adds a newer broadcast segment. Backup requests bypass HTTP caches. Searches have a 2.2-second budget and bounded requests.
+- Warm backup polling starts during live playback and runs roughly every two seconds after each probe finishes. CleanFeed can reuse media fetched in the last two seconds when it adds a newer broadcast segment. Backup requests bypass HTTP caches. Searches have a 2.2-second budget and count toward the native playlist refresh interval.
 - One forward-moving broadcast sequence/timestamp timeline governs source switching. Published URLs stay stable and source/map changes receive HLS discontinuities. Ad transitions do not force player reloads or insert empty video segments.
 - GraphQL header capture now handles `Request` objects and seeds newly created workers with previously captured headers. Native request objects still pass through unchanged.
 - Twitch's browser client-ad refusal hook is checked again after success so it can recover if Twitch resets its manager. A declined hook is not proof that every client ad was prevented.
@@ -128,7 +130,7 @@ If `twitchCleanFeedStatus is not a function`, first verify the latest version is
 
 ### Validation
 
-85 automated tests passed with Node.js 24. Coverage includes standalone video ads, current creative labels, ad prefetch rejection, public web and embed playback, warm handoffs, stable segment timing, strict waiting and cancellation, startup and midstream recovery, Source-quality selection and page-refresh audio restoration.
+90 automated tests passed with Node.js 24. Coverage includes standalone video ads, current creative labels, ad prefetch rejection, public web and embed playback, warm handoffs, stable segment timing, native refresh timing, strict waiting and cancellation, playback-aware status and recovery, Source-quality selection and page-refresh audio restoration.
 
 A controlled ad handoff using Jynxzi's live video in Helium stayed at 1080p60 with the same player and playback session. The HLS target duration stayed at 6 seconds despite a test ad playlist declaring 10 seconds. The player reported 1.19 seconds of live latency before the switch and a peak of 1.34 seconds during the handoff.
 

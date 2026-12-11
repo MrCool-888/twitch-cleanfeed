@@ -435,6 +435,25 @@ test('strict mode withholds detected ads until clean native content arrives', as
     assert(s.messages.some(message => message.status === 'waiting'));
     assert.equal(s.messages.at(-1).status, 'native');
 });
+test('backup search time counts toward the native refresh interval', async () => {
+    for (const searchTime of [1200, 2200]) {
+        const s = setup();
+        const started = Date.now();
+        let now = started, refreshedAt;
+        s.ctx.StrictAdBlocking = true;
+        s.ctx.Date = { now: () => now, parse: Date.parse };
+        s.ctx.findBackupStream = async () => { now += searchTime; return null; };
+        s.ctx.directWaitDelay = async delay => { now += delay; };
+        const result = await s.ctx.processM3U8(BASE, AD, async url => {
+            assert.equal(url, BASE);
+            refreshedAt = now;
+            return new Response(live(500));
+        });
+        assert.equal(refreshedAt - started, Math.max(s.ctx.StrictAdPollMs, searchTime));
+        assert.match(result, /main500\.ts/);
+        assert.doesNotMatch(result, /ad\.ts/);
+    }
+});
 test('strict mode holds an advancing ad break past the wait limit and releases the same session', async () => {
     const s = setup();
     const start = Date.parse('2026-12-08T20:00:00Z');
@@ -481,84 +500,104 @@ test('strict wait banner accurately describes withholding rather than native pla
     assert.match(s.notice().textContent, /Ads withheld.*waiting for clean/);
     assert.equal(s.ctx.directAdStatus.probes.popout.state, 'backup-has-ads');
 });
-test('a stalled startup gets one player retry even after its original playlist request stops', () => {
+function adHoldSetup(video = { currentTime: 0, readyState: 0 }) {
     const s = setup(), timers = new Map(), calls = [];
     let next = 0;
-    Object.assign(s.ctx, { location: { hostname: 'www.twitch.tv', pathname: '/test' },
+    const location = { hostname: 'www.twitch.tv', pathname: '/test' };
+    Object.assign(s.ctx, { document: { location },
         adHoldRetryTimer: 0, adHoldRetryChannel: null, adHoldRetriedChannels: new Set(),
-        getPlayerVideoElement: () => ({ currentTime: 0, readyState: 0 }), playerBufferState: {},
+        directPlayback: { video: null, position: 0, advancedAt: -Infinity },
+        getPlayerVideoElement: () => video, playerBufferState: {},
         doTwitchPlayerTask: (...args) => calls.push(args),
         setTimeout: handler => { timers.set(++next, handler); return next; }, clearTimeout: id => timers.delete(id) });
-    vm.runInContext(fn('updateAdHoldRecovery'), s.ctx);
-    const waiting = { channel: 'test', strict: true, startup: true, status: 'waiting', hasAds: true };
+    vm.runInContext(['getDirectChannel', 'isDirectVideoPlaying', 'updateAdHoldRecovery'].map(fn).join('\n'), s.ctx);
+    const fire = () => {
+        const [[id, timeout]] = timers;
+        timers.delete(id);
+        timeout();
+    };
+    return { ...s, timers, calls, video, location, fire, next: () => next };
+}
+const startupWait = { channel: 'test', strict: true, startup: true, status: 'waiting', hasAds: true };
+test('a stalled startup gets one player retry even after its original playlist request stops', () => {
+    const s = adHoldSetup(), { timers, calls } = s;
+    const waiting = startupWait;
     s.ctx.updateAdHoldRecovery(waiting);
     s.ctx.updateAdHoldRecovery({ ...waiting, status: 'searching' });
     s.ctx.updateAdHoldRecovery(waiting);
     assert.equal(timers.size, 1);
-    const originalTimeout = next;
+    const originalTimeout = s.next();
     s.ctx.updateAdHoldRecovery({ ...waiting, adProgress: true });
     assert.equal(timers.size, 1);
     assert(!timers.has(originalTimeout));
     s.ctx.updateAdHoldRecovery(waiting);
-    assert.equal(next, originalTimeout + 1);
-    const [timeout] = timers.values();
-    timers.clear();
-    timeout();
+    assert.equal(s.next(), originalTimeout + 1);
+    s.fire();
     assert.deepEqual(calls, [[false, true, 'ad-hold-recovery']]);
     s.ctx.updateAdHoldRecovery(waiting);
     assert.equal(timers.size, 0);
 });
 test('startup recovery cancels for playable media and ignores a tab that has moved on', () => {
-    const s = setup(), timers = new Map(), calls = [];
-    let next = 0;
-    Object.assign(s.ctx, { location: { hostname: 'www.twitch.tv', pathname: '/test' },
-        adHoldRetryTimer: 0, adHoldRetryChannel: null, adHoldRetriedChannels: new Set(),
-        getPlayerVideoElement: () => ({ currentTime: 0, readyState: 0 }), playerBufferState: {},
-        doTwitchPlayerTask: (...args) => calls.push(args),
-        setTimeout: handler => { timers.set(++next, handler); return next; }, clearTimeout: id => timers.delete(id) });
-    vm.runInContext(fn('updateAdHoldRecovery'), s.ctx);
-    const waiting = { channel: 'test', strict: true, startup: true, status: 'waiting', hasAds: true };
-    s.ctx.updateAdHoldRecovery(waiting);
-    s.ctx.updateAdHoldRecovery({ ...waiting, status: 'replaced' });
-    assert.equal(timers.size, 0);
-    s.ctx.updateAdHoldRecovery(waiting);
-    s.ctx.location.pathname = '/other';
-    [...timers.values()][0]();
-    assert.deepEqual(calls, []);
+    const s = adHoldSetup();
+    s.ctx.updateAdHoldRecovery(startupWait);
+    s.ctx.updateAdHoldRecovery({ ...startupWait, status: 'replaced' });
+    assert.equal(s.timers.size, 0);
+    s.ctx.updateAdHoldRecovery(startupWait);
+    s.video.currentTime = 12;
+    s.video.readyState = 1;
+    s.fire();
+    assert.deepEqual(s.calls, []);
+    s.ctx.updateAdHoldRecovery(startupWait);
+    s.location.pathname = '/other';
+    s.fire();
+    assert.deepEqual(s.calls, []);
 });
 test('a midstream ad hold recovers a disabled player after playlist polling stops', () => {
-    const s = setup(), calls = [];
-    let timeout = null;
     const playButton = { disabled: false };
     const video = { currentTime: 161, readyState: 2, paused: true,
         closest: () => ({ querySelector: () => playButton }) };
-    Object.assign(s.ctx, { location: { hostname: 'www.twitch.tv', pathname: '/test' },
-        adHoldRetryTimer: 0, adHoldRetryChannel: null, adHoldRetriedChannels: new Set(),
-        getPlayerVideoElement: () => video, playerBufferState: { wasPlayingAtAdStart: false },
-        doTwitchPlayerTask: (...args) => calls.push(args),
-        setTimeout: handler => { timeout = handler; return 1; }, clearTimeout: () => { timeout = null; } });
-    vm.runInContext(fn('updateAdHoldRecovery'), s.ctx);
-    const waiting = { channel: 'test', strict: true, startup: false, status: 'waiting', hasAds: true };
-    const fire = () => { const pending = timeout; timeout = null; pending(); };
+    const s = adHoldSetup(video);
+    const waiting = { ...startupWait, startup: false };
 
     s.ctx.updateAdHoldRecovery(waiting);
-    assert.equal(timeout, null);
+    assert.equal(s.timers.size, 0);
     s.ctx.playerBufferState.wasPlayingAtAdStart = true;
     s.ctx.updateAdHoldRecovery(waiting);
-    fire();
-    assert.equal(calls.length, 0);
+    s.fire();
+    assert.equal(s.calls.length, 0);
 
     playButton.disabled = true;
     s.ctx.updateAdHoldRecovery(waiting);
-    fire();
-    assert.deepEqual(calls, [[false, true, 'ad-hold-resume']]);
+    s.ctx.updateAdHoldRecovery({ ...waiting, channel: 'other', status: 'native', hasAds: false });
+    s.fire();
+    assert.deepEqual(s.calls, [[false, true, 'ad-hold-resume']]);
     s.ctx.updateAdHoldRecovery(waiting);
-    assert.equal(timeout, null);
+    assert.equal(s.timers.size, 0);
 
     video.paused = false;
+    video.readyState = 3;
     s.ctx.updateAdHoldRecovery({ ...waiting, status: 'native', hasAds: false });
     s.ctx.updateAdHoldRecovery(waiting);
-    assert.equal(typeof timeout, 'function');
+    assert.equal(s.timers.size, 1);
+});
+test('a midstream buffer dip does not restart playback or resume a user-paused player', () => {
+    const playButton = { disabled: true };
+    const video = { currentTime: 50, readyState: 4, paused: false,
+        closest: () => ({ querySelector: () => playButton }) };
+    const s = adHoldSetup(video);
+    s.ctx.playerBufferState.wasPlayingAtAdStart = true;
+    const waiting = { ...startupWait, startup: false };
+    s.ctx.updateAdHoldRecovery(waiting);
+    video.currentTime = 70;
+    video.readyState = 1;
+    s.fire();
+    assert.deepEqual(s.calls, []);
+
+    playButton.disabled = false;
+    video.paused = true;
+    s.ctx.updateAdHoldRecovery(waiting);
+    s.fire();
+    assert.deepEqual(s.calls, []);
 });
 test('midstream recovery keeps the same media player and access token', () => {
     const s = setup(), sources = [];
@@ -571,6 +610,27 @@ test('midstream recovery keeps the same media player and access token', () => {
     vm.runInContext(fn('doTwitchPlayerTask'), s.ctx);
     s.ctx.doTwitchPlayerTask(false, true, 'ad-hold-resume');
     assert.deepEqual(sources, [{ isNewMediaPlayerInstance: false, refreshAccessToken: false }]);
+});
+test('a worker error does not restart playing video or interrupt midroll buffering', () => {
+    const s = adHoldSetup({ currentTime: 52, readyState: 4, paused: false }), sources = [];
+    Object.assign(s.ctx, {
+        getPlayerAndState: () => ({ player: { isPaused: () => false, getHTMLVideoElement: () => s.video },
+            state: { setSrc: options => sources.push(options) } }),
+        localStorage: { getItem: () => null }, localStorageHookFailed: false,
+        iosSoftReload: false, postTwitchWorkerMessage: () => {}, setTimeout: () => 0
+    });
+    vm.runInContext(fn('doTwitchPlayerTask'), s.ctx);
+    s.ctx.isDirectVideoPlaying(s.video);
+    s.video.readyState = 2;
+    s.video.currentTime += 0.25;
+    s.ctx.doTwitchPlayerTask(false, true, 'early');
+    assert.deepEqual(sources, []);
+
+    s.ctx.playerBufferState.inAdBreak = true;
+    s.ctx.directPlayback.advancedAt = -Infinity;
+    s.video.readyState = 1;
+    s.ctx.doTwitchPlayerTask(false, true, 'early');
+    assert.deepEqual(sources, []);
 });
 test('relative media and map URLs resolve to the observed Twitch CDN', () => {
     const s = setup(), p = s.hls.parse(live(10, 'main', 1, null, 'init.mp4'), BASE);
@@ -678,8 +738,10 @@ test('a late preroll search cannot overwrite newer native playback or status', a
 });
 
 function bannerSetup() {
-    const s = setup(), callbacks = new Map(); let sequence = 0;
+    const s = setup(), callbacks = new Map(), handlers = new Map();
+    let sequence = 0, now = Date.now(), video = null;
     s.ctx.directAdBannerTimer = null;
+    s.ctx.directPlayback = { video: null, position: 0, advancedAt: -Infinity };
     function element() {
         return { isConnected: true, style: {}, dataset: {}, children: [], addEventListener() {}, setAttribute() {},
             appendChild(node) { this.children.push(node); node.parentNode = this; },
@@ -693,11 +755,18 @@ function bannerSetup() {
     }
     const root = element();
     s.ctx.cachedPlayerRootDiv = root;
-    s.ctx.document = { createElement: element };
+    s.ctx.document = { createElement: element, querySelector: selector => selector === '.video-player' ? root : null,
+        addEventListener: (event, handler) => handlers.set(event, handler) };
+    s.ctx.getPlayerVideoElement = () => video;
+    s.ctx.hideTwitchAdOverlays = () => {};
+    s.ctx.Date = { now: () => now };
     s.ctx.setTimeout = fn => { callbacks.set(++sequence, fn); return sequence; };
     s.ctx.clearTimeout = id => callbacks.delete(id);
-    vm.runInContext(['directBannerIsHidden', 'applyDirectBannerVisibility', 'ensureDirectBannerControls', 'updateAdblockBanner'].map(fn).join('\n'), s.ctx);
-    return { ...s, callbacks, notice: () => root.querySelector('.tas-adblock-overlay') };
+    s.ctx.setInterval = () => 1;
+    vm.runInContext(['directBannerIsHidden', 'applyDirectBannerVisibility', 'ensureDirectBannerControls', 'updateAdblockBanner',
+        'isDirectVideoPlaying', 'startDirectBannerControls'].map(fn).join('\n'), s.ctx);
+    return { ...s, callbacks, handlers, notice: () => root.querySelector('.tas-adblock-overlay'),
+        setVideo: value => { video = value; }, advanceTime: ms => { now += ms; } };
 }
 
 test('banner distinguishes searching, actual playlist replacement, and native fallback', () => {
@@ -722,6 +791,28 @@ test('banner hides on native content and expires when playlist messages stop', (
     assert.equal(s.notice().style.display, 'none');
     assert.equal(s.notice().textContent, '');
     assert.equal(s.ctx.directAdStatus.playlist, 'native');
+});
+test('the strict waiting banner follows the video even without a new playlist status', () => {
+    const s = bannerSetup();
+    const video = { tagName: 'VIDEO', currentTime: 10, readyState: 4, paused: false };
+    s.setVideo(video);
+    s.ctx.startDirectBannerControls();
+    s.ctx.updateAdblockBanner(startupWait);
+    assert.equal(s.notice().style.display, 'none');
+    assert.equal(s.ctx.directAdStatus.playlist, 'waiting');
+
+    video.currentTime = 10.25;
+    video.readyState = 2;
+    s.handlers.get('timeupdate')({ target: video });
+    assert.equal(s.notice().style.display, 'none');
+
+    s.advanceTime(2000);
+    s.handlers.get('waiting')({ target: video });
+    assert.equal(s.notice().style.display, 'block');
+
+    video.readyState = 4;
+    s.handlers.get('playing')({ target: video });
+    assert.equal(s.notice().style.display, 'none');
 });
 
 test('standalone video ads are suppressed independently of playlist status', () => {
@@ -942,7 +1033,7 @@ function audioSetup({ savedMute = '{"default":false}', volume = '0.5', playerAva
         poll: async () => {
             for (const { callback, delay } of [...intervals.values()]) if (delay === 500) await callback();
         },
-        pending: () => handlers.get('playing')?.size || 0 };
+        pending: () => [...(handlers.get('playing') || [])].filter(callback => callback.name === 'restore').length };
 }
 
 test('page refresh restores saved audible playback after Twitch starts muted', async () => {
@@ -1061,12 +1152,27 @@ test('a recent warm playlist without a newer segment still refreshes media', asy
 });
 test('fresh advancing warm media avoids a redundant foreground search', async () => {
     const s = setup();
+    await s.ctx.processM3U8(BASE, live(106, 'main', 14), s.realFetch);
     const key = s.ctx.backupQualityKey(target);
-    s.info.DirectSnapshots[key] = { observed: Date.now(),
+    s.info.DirectSnapshots[key] = { observed: Date.now() - 1400,
         backup: { type: 'popout', variant: target, playlist: s.hls.parse(live(120, 'warm', 14), BASE) } };
     const output = await s.ctx.processM3U8(BASE, AD, s.realFetch);
     assert(output.includes('warm120.ts'));
     assert.equal(s.requests.length, 0);
+    assert(!s.messages.some(message => message.status === 'searching'));
+});
+test('refreshing an active clean replacement preserves its status while the probe is pending', async () => {
+    const s = setup({ popout: { clean: true } });
+    await s.ctx.processM3U8(BASE, AD, s.realFetch);
+    assert.equal(s.messages.at(-1).status, 'replaced');
+    let resolveBackup;
+    s.info.DirectSnapshots = {};
+    s.ctx.findBackupStream = () => new Promise(resolve => { resolveBackup = resolve; });
+    const next = s.ctx.processM3U8(BASE, AD, s.realFetch);
+    assert.equal(s.messages.at(-1).status, 'replaced');
+    resolveBackup({ type: 'popout', variant: target, playlist: s.hls.parse(live(114, 'next'), BASE) });
+    assert.match(await next, /next114\.ts/);
+    assert.equal(s.messages.at(-1).status, 'replaced');
 });
 test('an ad break checks for Source quality before committing a warmed lower-resolution feed', async () => {
     const s = setup({ mobile_feed: { clean: true, variants: [{ res: '640x360', fps: 30 }] }, popout: { clean: true } });
