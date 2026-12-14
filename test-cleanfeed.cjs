@@ -20,17 +20,18 @@ function live(seq, prefix = 'main', count = 2, date = null, map = null) {
 }
 const AD = '#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-DATERANGE:ID="stitched-ad",CLASS="twitch-stitched-ad"\n#EXTINF:5,ad\nad.ts\n';
 function master(type, variants = [{ res: '1920x1080', fps: 60 }]) {
-    return '#EXTM3U\n' + variants.map(v => `#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=${v.res},FRAME-RATE=${v.fps ?? 60},CODECS="${v.codec || target.Codecs}"\nhttps://video-weaver.test.hls.ttvnw.net/${type}/${v.res}.m3u8\n`).join('');
+    return '#EXTM3U\n' + variants.map(v => `#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=${v.res},FRAME-RATE=${v.fps ?? 60},CODECS="${v.codec || target.Codecs}"\nhttps://video-weaver.test.hls.ttvnw.net/${type}/${v.url || v.res}.m3u8\n`).join('');
 }
 const names = ['declareOptions', 'createStreamInfo', 'parseAttributes', 'videoCodecFamily',
-    'getStreamVariantForResolution', 'getStreamUrlForResolution', 'backupQualityKey', 'backupQualityScore', 'isFullQualityBackup',
+    'getStreamVariantsForResolution', 'getStreamVariantForResolution', 'getStreamUrlForResolution', 'getAnonymousWebPlayerType',
+    'backupQualityKey', 'backupQualityScore', 'isFullQualityBackup',
     'fetchBackupText', 'probeBackupType', 'searchSourceBackups', 'findBackupStream', 'directSessionIsActive',
     'watchDirectBackup', 'reportDirectAdStatus', 'directProbeStatus', 'directWaitDelay',
     'processDirectPlaylist', 'processM3U8', 'createDirectHlsTools'];
 function setup(plans = {}) {
     const messages = [], tokens = [], requests = [];
     const ctx = vm.createContext({ console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
-        setInterval, clearInterval, Request, Response, Headers, URL, Blob, AbortController, Date, Map, Set, Uint8Array, atob, crypto,
+        setInterval, clearInterval, Request, Response, Headers, URL, URLSearchParams, Blob, AbortController, Date, Map, Set, Uint8Array, atob, crypto,
         postMessage: message => messages.push(message) });
     ctx.window = ctx; ctx.self = ctx;
     ctx.directAdStatus = { clientAdGate: 'checking' };
@@ -52,7 +53,8 @@ function setup(plans = {}) {
         const plan = plans[type] || {};
         if (plan.hang && u.hostname !== 'usher.ttvnw.net') return new Promise(() => {});
         if (u.hostname === 'usher.ttvnw.net') return new Response(master(type, plan.variants));
-        return new Response(plan.clean ? live(plan.seq ?? 100, type, 14) : AD);
+        const mediaPlan = plan.media?.[u.pathname.split('/').at(-1).replace(/\.m3u8$/, '')] || plan;
+        return new Response(mediaPlan.clean ? live(mediaPlan.seq ?? 100, type, 14) : AD);
     };
     // Playback tests deliberately avoid real recurring browser timers.
     ctx.watchDirectBackup = () => {};
@@ -96,11 +98,16 @@ test('public backup token requests omit the Twitch website session', async () =>
     assert.equal(sent.options.headers['Client-ID'], s.ctx.ClientID);
     assert.deepEqual(JSON.parse(sent.options.body).variables,
         { channelName: 'test', params: { platform: 'web', playerType: 'site', playerBackend: 'mediaplayer' } });
+    await s.ctx.getAccessToken('test', 'picture-by-picture-anonymous');
+    assert.equal(sent.options.credentials, 'omit');
+    assert.deepEqual(Object.keys(sent.options.headers).sort(), ['Client-ID', 'Content-Type']);
+    assert.deepEqual(JSON.parse(sent.options.body).variables,
+        { channelName: 'test', params: { platform: 'web', playerType: 'picture-by-picture', playerBackend: 'mediaplayer' } });
 });
 
 test('a clean public embed feed keeps Source while the public web feed carries ads', async () => {
     const s = setup({ 'embed-anonymous': { clean: true }, mobile_feed: { clean: true, variants: [{ res: '640x360', fps: 30 }] } });
-    s.info.UsherParams = '?allow_source=false&play_session_id=synthetic-signed-session&parent_domains=www.twitch.tv';
+    s.info.UsherParams = '?allow_source=false&supported_codecs=h264,h265,av1,evil&allow_4k=true&play_session_id=synthetic-signed-session&parent_domains=www.twitch.tv';
     s.ctx.StrictAdBlocking = true;
     const anonymousRequests = [];
     const fetch = (url, options) => {
@@ -117,7 +124,10 @@ test('a clean public embed feed keeps Source while the public web feed carries a
     const masterParams = anonymousRequests[0].url.searchParams;
     assert.equal(masterParams.get('player_type'), 'embed');
     assert.equal(masterParams.get('allow_source'), 'true');
+    assert.equal(masterParams.get('supported_codecs'), 'h264,h265,av1');
+    assert.equal(masterParams.get('allow_4k'), 'true');
     assert(!masterParams.has('play_session_id') && !masterParams.has('parent_domains'));
+    assert.deepEqual([...masterParams.keys()].sort(), ['allow_4k', 'allow_audio_only', 'allow_source', 'p', 'player_type', 'sig', 'supported_codecs', 'token'].sort());
     assert(anonymousRequests.every(request => request.options.credentials === 'omit'));
     assert.equal(s.info.DirectProbeStatus['site-anonymous'].state, 'backup-has-ads');
 });
@@ -144,6 +154,39 @@ test('mobile_feed is tried first and can preserve full resolution/frame rate', a
     assert.equal(backup.variant.Resolution, '1920x1080');
     assert.equal(backup.variant.FrameRate, 60);
     assert(backup.playlist.supported);
+});
+test('a failed preferred rendition falls through to a second ranked compatible rendition', async () => {
+    const s = setup({ mobile_feed: {
+        variants: [
+            { res: '1920x1080', fps: 60, url: 'wrong-codec', codec: 'hvc1.1.6.L120.90' },
+            { res: '1920x1080', fps: 60, url: 'preferred' },
+            { res: '1920x1080', fps: 60, url: 'clean-alternate' }
+        ],
+        media: { preferred: { clean: false }, 'clean-alternate': { clean: true, seq: 101 } }
+    } });
+    const result = await s.ctx.probeBackupType(s.info, 'mobile_feed', target, s.realFetch, Date.now() + 1000, s.info.AdBreakGeneration);
+    assert.equal(result.variant.Url.split('/').at(-1), 'clean-alternate.m3u8');
+    assert(result.playlist.supported);
+    const mediaPaths = s.requests.filter(url => url.includes('/mobile_feed/')).map(url => new URL(url).pathname);
+    assert.deepEqual(mediaPaths, ['/mobile_feed/preferred.m3u8', '/mobile_feed/clean-alternate.m3u8']);
+});
+test('a second rendition cannot extend the original backup search deadline', async () => {
+    const s = setup();
+    let now = Date.now();
+    s.ctx.Date = { now: () => now, parse: Date.parse };
+    s.info.BackupEncodingsM3U8Cache.mobile_feed = master('mobile_feed', [
+        { res: '1920x1080', url: 'preferred' }, { res: '1920x1080', url: 'alternate' }
+    ]);
+    s.info.BackupMasterFetchedAt.mobile_feed = now;
+    const deadline = now + 1000;
+    const requests = [];
+    const result = await s.ctx.probeBackupType(s.info, 'mobile_feed', target, async url => {
+        requests.push(new URL(url).pathname);
+        now = deadline;
+        return new Response(AD);
+    }, deadline, s.info.AdBreakGeneration);
+    assert.equal(result, null);
+    assert.deepEqual(requests, ['/mobile_feed/preferred.m3u8']);
 });
 test('matching popout quality beats an earlier low-quality mobile_feed result', async () => {
     const s = setup({ mobile_feed: { clean: true, variants: [{ res: '854x480', fps: 30 }] }, popout: { clean: true } });
@@ -190,8 +233,46 @@ test('a fresh picture-by-picture stream can replace ads when the full-quality ba
     assert(!out.includes('ad.ts'));
     assert.equal(s.info.DirectProbeStatus.mobile_feed.state, 'stale-media');
     assert.equal(s.messages.at(-1).activeBackupPlayerType, 'picture-by-picture');
+    assert(!s.tokens.includes('picture-by-picture-anonymous'));
     const masterUrl = s.requests.map(url => new URL(url)).find(url => url.searchParams.get('player_type') === 'picture-by-picture');
     assert.match(masterUrl.searchParams.get('play_session_id'), /^[0-9a-f]{32}$/);
+});
+test('anonymous web PiP is requested only after Source, Android PiP, and regular fallbacks fail', async () => {
+    const s = setup({
+        mobile_feed: { clean: false }, popout: { clean: false },
+        'site-anonymous': { clean: false }, 'embed-anonymous': { clean: false },
+        autoplay: { clean: false }, 'picture-by-picture': { clean: false },
+        'picture-by-picture-anonymous': { clean: true, seq: 102 }
+    });
+    s.ctx.StrictAdBlocking = true;
+    s.ctx.StrictAdWaitLimitMs = 0;
+    const output = await s.ctx.processM3U8(BASE, AD, s.realFetch);
+    assert.match(output, /picture-by-picture-anonymous102\.ts/);
+    const urls = s.requests.map(url => new URL(url));
+    const androidMaster = urls.findIndex(url => url.searchParams.get('token') === 'picture-by-picture');
+    const anonymousMaster = urls.findIndex(url => url.searchParams.get('token') === 'picture-by-picture-anonymous');
+    assert(androidMaster >= 0 && anonymousMaster > androidMaster, s.requests.join('\n'));
+    const publicMaster = urls[anonymousMaster];
+    assert.equal(publicMaster.pathname, '/api/v2/channel/hls/test.m3u8');
+    assert.equal(publicMaster.searchParams.get('player_type'), 'picture-by-picture');
+    assert(!publicMaster.searchParams.has('play_session_id'));
+    const tokenIndex = s.tokens.indexOf('picture-by-picture-anonymous');
+    assert(tokenIndex >= 0);
+    assert.equal(s.messages.at(-1).activeBackupPlayerType, 'picture-by-picture-anonymous');
+});
+test('anonymous web master derives safe codec and 4K hints from a HEVC target', async () => {
+    const t = { ...target, Resolution: '2560x1440', Codecs: 'hvc1.1.6.L120.90,mp4a.40.2' };
+    const s = setup({ 'site-anonymous': { clean: true,
+        variants: [{ res: '2560x1440', fps: 60, codec: t.Codecs }] } });
+    s.info.ResolutionList = [t];
+    s.info.UsherParams = '?supported_codecs=evil&play_session_id=private-session&parent_domains=private.example';
+    const found = await s.ctx.probeBackupType(s.info, 'site-anonymous', t, s.realFetch,
+        Date.now() + 1000, s.info.AdBreakGeneration);
+    assert(found);
+    const masterUrl = s.requests.map(url => new URL(url)).find(url => url.searchParams.get('token') === 'site-anonymous');
+    assert.equal(masterUrl.searchParams.get('supported_codecs'), 'h265');
+    assert.equal(masterUrl.searchParams.get('allow_4k'), 'true');
+    assert(!masterUrl.searchParams.has('play_session_id') && !masterUrl.searchParams.has('parent_domains'));
 });
 test('an ad soon after opening a channel can use a fresh full-quality PlayStation feed', async () => {
     const s = setup({ 'site-ps4': { clean: true } });

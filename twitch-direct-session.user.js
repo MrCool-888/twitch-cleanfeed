@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch CleanFeed
 // @namespace    twitch-direct-session-browser-port
-// @version      1.2.8
+// @version      1.2.9
 // @downloadURL  https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @updateURL    https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/main/twitch-cleanfeed.user.js
 // @homepageURL  https://github.com/MrCool-888/twitch-cleanfeed
@@ -65,7 +65,7 @@
         return;
     }
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
-    const directAdStatus = { version: '1.2.8', playlist: 'waiting', clientAdGate: 'checking',
+    const directAdStatus = { version: '1.2.9', playlist: 'waiting', clientAdGate: 'checking',
         channel: null, context: null, resolution: null, frameRate: null, reason: null, updatedAt: null };
     let directAdBannerTimer = null;
     let adHoldRetryTimer = 0, adHoldRetryChannel = null;
@@ -303,10 +303,12 @@
                     ${videoCodecFamily.toString()}
                     ${getStreamUrlForResolution.toString()}
                     ${getStreamVariantForResolution.toString()}
+                    ${getStreamVariantsForResolution.toString()}
                     ${backupQualityKey.toString()}
                     ${backupQualityScore.toString()}
                     ${isFullQualityBackup.toString()}
                     ${fetchBackupText.toString()}
+                    ${getAnonymousWebPlayerType.toString()}
                     ${probeBackupType.toString()}
                     ${searchSourceBackups.toString()}
                     ${findBackupStream.toString()}
@@ -686,13 +688,13 @@
     }
     // Match the codec as well as dimensions: an AVC backup must not be fed into
     // an HEVC/AV1 decoder. Ignore audio-only and malformed master entries.
-    function getStreamVariantForResolution(master, target) {
+    function getStreamVariantsForResolution(master, target) {
         const lines = master.split(/\r?\n/);
         const [tw, th] = String(target.Resolution).split('x').map(Number);
-        if (!(tw > 0 && th > 0)) return null;
+        if (!(tw > 0 && th > 0)) return [];
         const family = videoCodecFamily(target.Codecs);
         const codecKey = (target.Codecs || '').split(',').map(c => c.trim()).find(c => /^(?:avc1|hvc1|hev1|av01)/i.test(c))?.slice(0, 4).toLowerCase();
-        if (family === 'unknown') return null;
+        if (family === 'unknown') return [];
         const candidates = [];
         for (let i = 0; i < lines.length - 1; i++) {
             if (!lines[i].startsWith('#EXT-X-STREAM-INF:')) continue;
@@ -711,7 +713,10 @@
             Math.abs(a.Area - tw * th) - Math.abs(b.Area - tw * th) ||
             Math.abs(a.FrameRate - tf) - Math.abs(b.FrameRate - tf) ||
             Number(b.Video === target.Video) - Number(a.Video === target.Video));
-        return candidates[0] || null;
+        return candidates;
+    }
+    function getStreamVariantForResolution(master, target) {
+        return getStreamVariantsForResolution(master, target)[0] || null;
     }
     function getStreamUrlForResolution(master, target) {
         return getStreamVariantForResolution(master, target)?.Url || null;
@@ -754,8 +759,13 @@
             })(), timeout]);
         } finally { clearTimeout(timer); callerSignal?.removeEventListener('abort', cancel); }
     }
+    function getAnonymousWebPlayerType(type) {
+        if (type === 'site-anonymous' || type === 'embed-anonymous' || type === 'picture-by-picture-anonymous') {
+            return type.replace(/-anonymous$/, '');
+        }
+    }
     async function probeBackupType(info, type, target, realFetch, deadline, generation) {
-        const anonymousWeb = type === 'site-anonymous' || type === 'embed-anonymous';
+        const anonymousWeb = getAnonymousWebPlayerType(type);
         const requestOptions = anonymousWeb ? { credentials: 'omit' } : undefined;
         const remaining = () => {
             const ms = Math.min(BackupRequestTimeoutMs, deadline - Date.now());
@@ -785,9 +795,21 @@
                         masterUrl.searchParams.set('sig', token.signature);
                         masterUrl.searchParams.set('token', token.value);
                         if (anonymousWeb) {
-                            masterUrl.searchParams.set('player_type', type === 'site-anonymous' ? 'site' : 'embed');
+                            masterUrl.searchParams.set('player_type', anonymousWeb);
                             masterUrl.searchParams.set('allow_source', 'true');
                             masterUrl.searchParams.set('allow_audio_only', 'true');
+                            const nativeParams = new URLSearchParams(info.UsherParams);
+                            const nativeCodecs = (nativeParams.get('supported_codecs') || '').split(',')
+                                .map(codec => codec.trim().toLowerCase()).filter(codec => /^(?:h264|h265|av1)$/.test(codec));
+                            const nativeVariants = info.ResolutionList.length ? info.ResolutionList : [target];
+                            const codecHints = { avc: 'h264', hevc: 'h265', av1: 'av1' };
+                            const codecs = new Set(nativeCodecs.length ? nativeCodecs :
+                                nativeVariants.map(variant => codecHints[videoCodecFamily(variant.Codecs)]).filter(Boolean));
+                            if (codecs.size) masterUrl.searchParams.set('supported_codecs', [...codecs].join(','));
+                            if (nativeParams.get('allow_4k') === 'true' ||
+                                nativeVariants.some(variant => Number(String(variant.Resolution).split('x')[1]) > 1080)) {
+                                masterUrl.searchParams.set('allow_4k', 'true');
+                            }
                             masterUrl.searchParams.set('p', String(Math.floor(Math.random() * 1000000)));
                         } else if (type === 'picture-by-picture' || type === 'site-ps4') {
                             masterUrl.searchParams.set('player_type', type === 'site-ps4' ? 'site' : type);
@@ -809,42 +831,56 @@
                 }
             }
             if (info.AdBreakGeneration !== generation || !directSessionIsActive(info)) return null;
-            const variant = getStreamVariantForResolution(master, target);
-            if (!variant) { directProbeStatus(info, type, "no-compatible-rendition"); return null; }
-            if (!PreferLowQualityBackup && !isFullQualityBackup({ variant }, target)) {
+            const variants = getStreamVariantsForResolution(master, target);
+            if (!variants.length) { directProbeStatus(info, type, "no-compatible-rendition"); return null; }
+            const eligible = PreferLowQualityBackup ? variants : variants.filter(variant => isFullQualityBackup({ variant }, target));
+            if (!eligible.length) {
                 directProbeStatus(info, type, 'lower-quality-disabled');
                 return null;
             }
             probeStage = "media";
-            const text = await fetchBackupText(realFetch, variant.Url, remaining(), requestOptions);
-            if (info.AdBreakGeneration !== generation || !directSessionIsActive(info)) return null;
-            const playlist = DirectHls.recoverLiveTail(DirectHls.parse(text, variant.Url, true), text);
-            if (!playlist.supported || playlist.ads || playlist.ended || !playlist.segments.length ||
-                playlist.segments.some(segment => segment.liveSequence === null)) {
-                if (anonymousWeb && playlist.ended) delete info.BackupEncodingsM3U8Cache[type];
-                directProbeStatus(info, type, !playlist.supported ? "unsupported-media" : playlist.ads ? "backup-has-ads" :
-                    playlist.ended ? "ended" : "missing-live-sequence");
-                // Keep the master: ad markers in a media playlist do not expire its token.
-                info.LoggedBackupAdsByType ||= new Set();
-                if (!info.LoggedBackupAdsByType.has(type)) {
-                    info.LoggedBackupAdsByType.add(type);
-                    console.log('[DIRECT] Backup stream (' + type + ') unavailable or also has ads');
+            const candidates = [eligible[0], eligible.find(variant => variant.Url !== eligible[0].Url)].filter(Boolean);
+            let rejection, requestError, ended = false;
+            for (const variant of candidates) {
+                if (Date.now() >= deadline) break;
+                const text = await fetchBackupText(realFetch, variant.Url, remaining(), requestOptions).catch(error => {
+                    requestError = error;
+                    return null;
+                });
+                if (info.AdBreakGeneration !== generation || !directSessionIsActive(info)) return null;
+                if (text === null) continue;
+                const playlist = DirectHls.recoverLiveTail(DirectHls.parse(text, variant.Url, true), text);
+                if (!playlist.supported || playlist.ads || playlist.ended || !playlist.segments.length ||
+                    playlist.segments.some(segment => segment.liveSequence === null)) {
+                    ended ||= playlist.ended;
+                    rejection ||= !playlist.supported ? "unsupported-media" : playlist.ads ? "backup-has-ads" :
+                        playlist.ended ? "ended" : "missing-live-sequence";
+                    info.LoggedBackupAdsByType ||= new Set();
+                    if (!info.LoggedBackupAdsByType.has(type)) {
+                        info.LoggedBackupAdsByType.add(type);
+                        console.log('[DIRECT] Backup stream (' + type + ') contains unusable media or ads');
+                    }
+                    continue;
                 }
-                return null;
+                const liveWindow = info.DirectLanes[target.Url]?.window;
+                const edge = liveWindow?.lastLive;
+                if (edge != null && playlist.segments.every(segment => segment.liveSequence <= edge)) {
+                    rejection ||= 'stale-media';
+                    continue;
+                }
+                if (liveWindow && !liveWindow.fitsTargetDuration(playlist)) {
+                    rejection ||= 'incompatible-segment-duration';
+                    continue;
+                }
+                info.FailedBackupPlayerTypes.delete(type);
+                directProbeStatus(info, type, "clean");
+                return { type, variant, text, playlist, observed: Date.now() };
             }
-            const liveWindow = info.DirectLanes[target.Url]?.window;
-            const edge = liveWindow?.lastLive;
-            if (edge != null && playlist.segments.every(segment => segment.liveSequence <= edge)) {
-                directProbeStatus(info, type, 'stale-media');
-                return null;
-            }
-            if (liveWindow && !liveWindow.fitsTargetDuration(playlist)) {
-                directProbeStatus(info, type, 'incompatible-segment-duration');
-                return null;
-            }
-            info.FailedBackupPlayerTypes.delete(type);
-            directProbeStatus(info, type, "clean");
-            return { type, variant, text, playlist, observed: Date.now() };
+            if (!rejection && requestError) throw requestError;
+            // An ad-bearing playlist can serve clean media later on the same session.
+            if (anonymousWeb && ended) delete info.BackupEncodingsM3U8Cache[type];
+            directProbeStatus(info, type, rejection || 'media-failed');
+            return null;
         } catch (error) {
             if (info.AdBreakGeneration === generation) {
                 info.FailedBackupPlayerTypes.set(type, Date.now());
@@ -887,16 +923,19 @@
     async function findBackupStream(info, target, realFetch, preferFullQuality = false) {
         const generation = info.AdBreakGeneration;
         const key = backupQualityKey(target);
+        const webPip = 'picture-by-picture-anonymous';
         const state = info.BackupPlaybackByQuality[key] ||= {
             activeType: null, inFlight: null, lastResult: null, resultAt: 0,
             lastQualityProbeAt: 0, upgradeType: null, upgradeProbe: null, preferFullQuality: false
         };
+        if (!info.IsShowingAd && state.activeType === webPip) state.activeType = null;
         if (state.inFlight) {
             state.preferFullQuality ||= preferFullQuality;
             return state.inFlight;
         }
         // Coalesce simultaneous requests, never replay a playlist for whole seconds.
         if (state.lastResult && !state.upgradeType && Date.now() - state.resultAt < 250 &&
+            (info.IsShowingAd || state.lastResult.type !== webPip) &&
             (!preferFullQuality || isFullQualityBackup(state.lastResult, target))) return state.lastResult;
         state.preferFullQuality = preferFullQuality;
         const search = (async () => {
@@ -940,6 +979,11 @@
                 for (const candidate of await fallbackProbe) {
                     if (candidate && (!best || backupQualityScore(candidate, target) > backupQualityScore(best, target))) best = candidate;
                 }
+            }
+            // Try the separate web PiP feed only when the usual feeds have no usable media.
+            if (!best && info.IsShowingAd && activeType !== webPip && state.activeType !== webPip && Date.now() < deadline &&
+                info.AdBreakGeneration === generation && directSessionIsActive(info)) {
+                best = await probeBackupType(info, webPip, target, realFetch, deadline, generation);
             }
             if (best && info.AdBreakGeneration === generation) state.activeType = best.type;
             return best;
@@ -1676,10 +1720,10 @@
     }
     // Request a playback access token from Twitch GQL using the given player type
     function getAccessToken(channelName, playerType, timeoutMs = 5000) {
-        const anonymousWeb = playerType === 'site-anonymous' || playerType === 'embed-anonymous';
+        const anonymousWeb = getAnonymousWebPlayerType(playerType);
         if (anonymousWeb || playerType === 'picture-by-picture') {
             const platform = anonymousWeb ? 'web' : 'android';
-            const params = { platform, playerType: anonymousWeb ? playerType.replace(/-anonymous$/, '') : playerType };
+            const params = { platform, playerType: anonymousWeb || playerType };
             if (anonymousWeb) params.playerBackend = 'mediaplayer';
             return gqlRequest({
                 operationName: 'StreamAccessTokenQuery',

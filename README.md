@@ -4,7 +4,7 @@ A browser userscript that tries to block Twitch ads while keeping stream quality
 
 **[Install the script][install-script]** · **[Download from Releases](https://github.com/MrCool-888/twitch-cleanfeed/releases/latest)**
 
-[install-script]: https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/v1.2.8/twitch-cleanfeed.user.js
+[install-script]: https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/v1.2.9/twitch-cleanfeed.user.js
 
 ## Get started
 
@@ -39,6 +39,8 @@ Version 1.2.6 checks Twitch's public web and embed feeds during ad holds. Either
 Version 1.2.7 prepares the public embed session while the main stream is playing. CleanFeed keeps the published segment timing when it switches to a compatible backup. If a midstream hold leaves the player stuck, recovery reuses the player and its playback token.
 
 Version 1.2.8 refreshes the native playlist sooner during ad holds and can use a recent backup that advances the live edge. The waiting message hides as soon as the video resumes. A midstream ad hold triggers a retry only when Twitch has stopped the player and disabled Play.
+
+Version 1.2.9 can try a second compatible rendition within the same backup feed and search deadline. Anonymous Twitch backups request compatible codecs for higher-resolution streams. If the usual feeds have no usable video, CleanFeed also checks an anonymous web picture-in-picture feed.
 
 Need help or want the technical details? Expand the guide below.
 
@@ -130,7 +132,7 @@ If `twitchCleanFeedStatus is not a function`, first verify the latest version is
 
 ### Validation
 
-90 automated tests passed with Node.js 24. Coverage includes standalone video ads, current creative labels, ad prefetch rejection, public web and embed playback, warm handoffs, stable segment timing, native refresh timing, strict waiting and cancellation, playback-aware status and recovery, Source-quality selection and page-refresh audio restoration.
+94 automated tests passed with Node.js 24. Coverage includes standalone video ads, current creative labels, ad prefetch rejection, anonymous backup requests, fallback rendition selection, warm handoffs, stable segment timing, native refresh timing, strict waiting and cancellation, playback-aware status and recovery, Source-quality selection and page-refresh audio restoration.
 
 A controlled ad handoff using Jynxzi's live video in Helium stayed at 1080p60 with the same player and playback session. The HLS target duration stayed at 6 seconds despite a test ad playlist declaring 10 seconds. The player reported 1.19 seconds of live latency before the switch and a peak of 1.34 seconds during the handoff.
 
