@@ -1,18 +1,20 @@
 # Twitch CleanFeed
 
-A browser userscript that tries to block Twitch ads while keeping stream quality high. Inspired by [twitch-patched](https://github.com/ryykitty/twitch-patched).
+**Retired at v1.2.9.** The browser userscript source and releases remain public for reference. GiginoTV’s userscript is the recommended browser alternative. CleanFeed 2.0.0 brings GiginoTV’s ad-blocking engine to StreamNook on Windows and Android Plugin Preview. [GiginoTV/Twitch-Adblock](https://github.com/GiginoTV/Twitch-Adblock) · [Twitch CleanFeed 2.0.0 for StreamNook](https://github.com/MrCool-888/streamnook-cleanfeed/releases/tag/v2.0.0)
 
-**[Install the script][install-script]** · **[Download from Releases](https://github.com/MrCool-888/twitch-cleanfeed/releases/latest)**
+**Legacy v1.2.9:** [Archived install file][install-script] · [Release archive](https://github.com/MrCool-888/twitch-cleanfeed/releases)
 
 [install-script]: https://raw.githubusercontent.com/MrCool-888/twitch-cleanfeed/v1.2.9/twitch-cleanfeed.user.js
 
-## Get started
+## Legacy installation reference
+
+These instructions are retained for existing users of the archived browser script. The repository's update metadata and URLs are preserved for reference.
 
 1. Install a userscript extension such as **Violentmonkey**.
-2. Click **Install the script** above, then confirm installation in your extension.
+2. Click **Archived install file** above, then confirm installation in your extension.
 3. Disable other Twitch ad-blocking userscripts and refresh Twitch.
 
-Already using Twitch Direct Session? Choose **Check for updates** for the existing script in Violentmonkey, then refresh Twitch. Keep automatic updates enabled. If you install a new copy using the link instead, disable the old copy to avoid running both. If the link only shows code, replace the entire source of your existing script and save it.
+If you already have a copy installed, its userscript extension may still check the preserved update URL. The archived repository has no planned browser userscript updates. If you install this archived copy, disable any other copy to avoid running both. If the link only shows code, replace the entire source of your existing script and save it.
 
 ## What to expect
 
@@ -47,7 +49,7 @@ Need help or want the technical details? Expand the guide below.
 <details>
 <summary><strong>Full guide: troubleshooting, settings, tests, and credits</strong></summary>
 
-[Install / download the userscript][install-script] · [License](./LICENSE) · [Attribution](./NOTICE)
+[Archived install file][install-script] · [Release archive](https://github.com/MrCool-888/twitch-cleanfeed/releases) · [License](./LICENSE) · [Attribution](./NOTICE)
 
 Browser adaptation of [ryykitty/twitch-patched](https://github.com/ryykitty/twitch-patched/tree/ac1d3cbe090a482a256219938e6b77211319c95b), with quality-aware direct playback and strict handling of detected stream ads.
 
@@ -59,7 +61,7 @@ Browser adaptation of [ryykitty/twitch-patched](https://github.com/ryykitty/twit
 
 Replace the entire source. A previously submitted saved copy combined old and replacement lines, creating duplicate variable declarations and an unmatched brace; that prevented the script from starting. Copying the complete file avoids retaining those obsolete lines.
 
-Version 1.1.1 adds explicit download and update URLs pointing to the script on this repository’s `main` branch. Install it once to give an older manually pasted copy those URLs. Keep automatic updates enabled in your userscript extension. Future published versions must increase `@version`; the extension checks periodically, so updates are not instant. [Violentmonkey’s update documentation](https://violentmonkey.github.io/api/metadata-block/#downloadurl).
+Version 1.1.1 added explicit download and update URLs pointing to this repository. They remain in the archived script for existing installations. [Violentmonkey’s update documentation](https://violentmonkey.github.io/api/metadata-block/#downloadurl) describes the metadata behavior.
 
 ### The actual backup-rejection bug
 
@@ -116,7 +118,7 @@ Version 1.1.5 makes the **CleanFeed toggle** in the bottom-right player controls
 
 The canonical script and release asset are **`twitch-cleanfeed.user.js`**; tests are **`test-cleanfeed.cjs`**. `twitch-direct-session.user.js` is an identical compatibility copy for previously installed scripts checking the old update URL. Install only one copy. Both use the same name and namespace. New updates point to the CleanFeed filename. The namespace and preference keys retain their older internal names so existing installations and saved choices continue to work.
 
-To upgrade a previously installed copy, use Violentmonkey’s **Check for updates**. A fresh manual installation when changing from the old Twitch Direct Session name may create a second copy; disable the older script if you install that way. [Violentmonkey’s metadata documentation](https://violentmonkey.github.io/api/metadata-block/#name) explains installation identity.
+When this repository was active, existing users could upgrade through Violentmonkey’s **Check for updates**. A fresh manual installation when changing from the old Twitch Direct Session name may create a second copy; disable the older script if you install that way. [Violentmonkey’s metadata documentation](https://violentmonkey.github.io/api/metadata-block/#name) explains installation identity.
 
 In Twitch's F12 Console, select the **top** execution context and type:
 
